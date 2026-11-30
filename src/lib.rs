@@ -35,6 +35,7 @@ pub mod pyproject;
 pub mod pytest;
 pub mod python_detect;
 pub(crate) mod smells;
+pub(crate) mod summary;
 pub(crate) mod suspicion;
 pub(crate) mod sut_calls;
 pub(crate) mod verification;
@@ -106,6 +107,34 @@ pub struct Project {
 
 /// Suite-level dynamic metrics. Run 1 leaves these at their defaults
 /// (pytest invocation lives in Run 2).
+impl Project {
+    /// The name the text views title a project with: the directory basename
+    /// (what the user typed), followed by the pyproject `[project].name` in
+    /// parentheses when the two differ. A path with no basename (the
+    /// filesystem root) falls back to the project name alone.
+    pub(crate) fn display_name(&self) -> String {
+        let basename = self.path.file_name().and_then(|n| n.to_str()).unwrap_or(&self.name);
+        if basename == self.name {
+            basename.to_string()
+        } else {
+            format!("{basename} ({})", self.name)
+        }
+    }
+}
+
+impl Inventory {
+    /// The records of the `top_suspicious.test_functions` shortlist, in
+    /// shortlist order. A nodeid with no record is skipped.
+    pub(crate) fn shortlisted_tests(&self) -> impl Iterator<Item = &TestRecord> {
+        let by_nodeid: std::collections::BTreeMap<&str, &TestRecord> =
+            self.test_functions.iter().map(|t| (t.nodeid.as_str(), t)).collect();
+        self.top_suspicious
+            .test_functions
+            .iter()
+            .filter_map(move |nodeid| by_nodeid.get(nodeid.as_str()).copied())
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Suite {
     pub test_count: Option<u64>,
@@ -341,6 +370,17 @@ pub fn render_pretty(inv: &Inventory, top_n: usize) -> String {
 /// emits a workspace header followed by one per-member section.
 pub fn render_pretty_workspace(ws: &WorkspaceInventory, top_n: usize) -> String {
     pretty::render_workspace(ws, top_n)
+}
+
+/// Render the compact summary of one project: suite figures, what ran, the
+/// suspicious shortlist with scores, slow tests and stale accept entries.
+pub fn render_summary(inv: &Inventory) -> String {
+    summary::render(inv)
+}
+
+/// Render the compact summary of a workspace audit, one block per member.
+pub fn render_summary_workspace(ws: &WorkspaceInventory) -> String {
+    summary::render_workspace(ws)
 }
 
 /// Build an empty file-record for a single .py file. Counts are filled in by
