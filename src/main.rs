@@ -10,6 +10,9 @@
 //! Run 3 adds `--format <json|pretty>` (default `json`). `pretty` writes the
 //! human-readable view; `json` is the structured `Inventory` payload.
 //!
+//! `--format summary` is a third, audit-only view: the few lines per project
+//! that pick the work, small enough to paste into an agent's prompt.
+//!
 //! Run 4 adds `pycoati guide [PAGE]`, which prints the workflow instructions
 //! embedded in the binary (see [`pycoati::guide`]). The audit itself keeps its
 //! bare-positional form — `pycoati <path>` is unchanged — so the subcommand is
@@ -40,6 +43,20 @@ enum Format {
     Json,
     /// Aligned-column plain-text view for terminals.
     Pretty,
+}
+
+/// Output format selector for the audit's `--format`: [`Format`] plus the
+/// compact `summary`, which has no counterpart for a run plan.
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum AuditFormat {
+    /// Structured `Inventory` JSON (pretty-printed). Default.
+    Json,
+    /// Aligned-column plain-text view for terminals.
+    Pretty,
+    /// Compact text for an agent's prompt: per project the suite figures,
+    /// what ran, the suspicious shortlist with scores, slow tests and stale
+    /// accept entries.
+    Summary,
 }
 
 #[derive(Parser, Debug)]
@@ -132,9 +149,12 @@ struct Cli {
     no_coverage: bool,
 
     /// Output format. `json` (default) emits the structured `Inventory`
-    /// payload; `pretty` emits the aligned-column plain-text view.
-    #[arg(long, value_enum, default_value_t = Format::Json)]
-    format: Format,
+    /// payload; `pretty` emits the aligned-column plain-text view; `summary`
+    /// emits a few lines per project (suite figures, the suspicious
+    /// shortlist with scores, slow tests, stale accept entries) to paste
+    /// into an agent's prompt.
+    #[arg(long, value_enum, default_value_t = AuditFormat::Json)]
+    format: AuditFormat,
 
     /// Where to anchor pytest's subprocess cwd when auditing a uv
     /// workspace. `root` (default) runs every member's pytest from the
@@ -188,8 +208,9 @@ enum Command {
     /// `inventory.json` is present there, otherwise `setup`.
     Guide {
         /// Page to print. Omit to select by filesystem state: `analyze` when
-        /// an `inventory.json` is present, otherwise `setup`. `remediate` is
-        /// never auto-selected — ask for it by name.
+        /// an `inventory.json` is present, otherwise `setup`. `remediate`,
+        /// `plan` and `unattended` are never auto-selected — ask for them by
+        /// name.
         #[arg(value_enum)]
         page: Option<GuidePage>,
     },
@@ -270,6 +291,8 @@ enum GuidePage {
     Remediate,
     /// `pycoati plan`: parallel pytest runs for a monorepo.
     Plan,
+    /// What changes in `remediate` when a merge request is the approval gate.
+    Unattended,
 }
 
 impl From<GuidePage> for pycoati::guide::Page {
@@ -279,6 +302,7 @@ impl From<GuidePage> for pycoati::guide::Page {
             GuidePage::Analyze => Self::Analyze,
             GuidePage::Remediate => Self::Remediate,
             GuidePage::Plan => Self::Plan,
+            GuidePage::Unattended => Self::Unattended,
         }
     }
 }
@@ -427,23 +451,34 @@ fn run_audit(cli: &Cli) -> Result<()> {
     };
 
     let mut payload = match (&result, cli.format) {
-        (pycoati::AuditResult::Single(inv), Format::Json) => {
+        (pycoati::AuditResult::Single(inv), AuditFormat::Json) => {
             serde_json::to_string_pretty(inv).context("failed to serialize inventory")?
         }
-        (pycoati::AuditResult::Single(inv), Format::Pretty) => pycoati::render_pretty(inv, top_n),
-        (pycoati::AuditResult::Workspace(ws), Format::Json) => {
+        (pycoati::AuditResult::Single(inv), AuditFormat::Pretty) => {
+            pycoati::render_pretty(inv, top_n)
+        }
+        (pycoati::AuditResult::Single(inv), AuditFormat::Summary) => pycoati::render_summary(inv),
+        (pycoati::AuditResult::Workspace(ws), AuditFormat::Json) => {
             serde_json::to_string_pretty(ws).context("failed to serialize workspace inventory")?
         }
-        (pycoati::AuditResult::Workspace(ws), Format::Pretty) => {
+        (pycoati::AuditResult::Workspace(ws), AuditFormat::Pretty) => {
             pycoati::render_pretty_workspace(ws, top_n)
         }
+        (pycoati::AuditResult::Workspace(ws), AuditFormat::Summary) => {
+            pycoati::render_summary_workspace(ws)
+        }
     };
+    // The summary ends in a newline of its own; `write_payload` adds one for
+    // stdout and none for a file, so drop it here to meet both.
+    if matches!(cli.format, AuditFormat::Summary) {
+        payload.truncate(payload.trim_end().len());
+    }
 
-    // Guide footer. Gated on `Format::Pretty` before anything else, so the
+    // Guide footer. Gated on `AuditFormat::Pretty` before anything else, so the
     // JSON payload — stdout or `--output` file — stays byte-identical to a
     // build without this feature. `pretty` is a human view by construction,
     // so the footer rides along with it wherever it is written.
-    if matches!(cli.format, Format::Pretty) && reports_candidates(&result) {
+    if matches!(cli.format, AuditFormat::Pretty) && reports_candidates(&result) {
         payload.push_str(SCAN_FOOTER);
     }
 

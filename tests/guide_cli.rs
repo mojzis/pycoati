@@ -44,6 +44,9 @@ fn remediate_page() -> &'static str {
 fn plan_page() -> &'static str {
     pycoati::guide::PLAN
 }
+fn unattended_page() -> &'static str {
+    pycoati::guide::UNATTENDED
+}
 
 // --- explicit page selection ------------------------------------------------
 
@@ -55,6 +58,7 @@ fn explicit_pages_print_verbatim_and_exit_zero() {
         ("analyze", analyze_page()),
         ("remediate", remediate_page()),
         ("plan", plan_page()),
+        ("unattended", unattended_page()),
     ] {
         let out = guide_in(dir.path(), Some(arg));
         assert_eq!(out, expected, "`pycoati guide {arg}` must print the page verbatim");
@@ -134,7 +138,7 @@ fn bare_guide_accepts_a_workspace_inventory() {
 }
 
 #[test]
-fn remediate_and_plan_are_never_auto_selected() {
+fn only_setup_and_analyze_are_auto_selected() {
     // Whatever the filesystem says, the bare form only ever yields setup or
     // analyze — `remediate` is reachable by breadcrumb or explicit arg only,
     // and `plan` sits outside the audit workflow altogether.
@@ -143,6 +147,7 @@ fn remediate_and_plan_are_never_auto_selected() {
         let shown = guide_in(dir.path(), None);
         assert_ne!(shown, remediate_page(), "{state}");
         assert_ne!(shown, plan_page(), "{state}");
+        assert_ne!(shown, unattended_page(), "{state}");
         fs::write(dir.path().join("inventory.json"), r#"{"schema_version":"2"}"#).expect("write");
     }
 }
@@ -156,6 +161,7 @@ fn every_page_ends_with_a_single_next_line() {
         ("analyze", analyze_page()),
         ("remediate", remediate_page()),
         ("plan", plan_page()),
+        ("unattended", unattended_page()),
     ] {
         let trimmed = page.trim_end();
         let lines: Vec<&str> = trimmed.lines().collect();
@@ -205,6 +211,79 @@ fn setup_page_names_pytest_cov_as_a_precondition() {
     let section = &text[start..end];
     assert!(section.contains("pytest-cov"), "preconditions should name the plugin: {section}");
     assert!(section.contains("--no-coverage"), "and the flag that makes it optional: {section}");
+}
+
+/// The text of one `## ` section of a page, heading included.
+fn section<'a>(page: &'a str, heading: &str) -> &'a str {
+    // Anchored on the line start, so a mention in prose is not a section.
+    let anchored = format!("\n{heading}");
+    let start =
+        page.find(&anchored).unwrap_or_else(|| panic!("page has no `{heading}` section")) + 1;
+    let end = page[start + heading.len()..]
+        .find("\n## ")
+        .map_or(page.len(), |i| start + heading.len() + i);
+    &page[start..end]
+}
+
+/// Issue 43: a scheduled agent has no human to approve mid-run. The gate has
+/// to name its own exception, or an agent told to "follow the guide" reads
+/// `remediate` and stops for an approval that never comes.
+#[test]
+fn remediate_gate_points_unattended_runs_at_their_own_page() {
+    let gate = section(remediate_page(), "## The approval gate");
+    assert!(
+        gate.contains("pycoati guide unattended"),
+        "the approval gate must name the unattended page: {gate}"
+    );
+    assert!(gate.contains("merge request"), "and say which runs it is for: {gate}");
+}
+
+/// Issue 43: the `remediate` rules a merge-request run changes, and the ones
+/// it keeps, are each stated on the unattended page.
+#[test]
+fn unattended_page_covers_every_rule_it_changes() {
+    let page = unattended_page();
+    for heading in [
+        "## When this page applies",
+        "## The approval gate",
+        "## Scope",
+        "## Rung 6",
+        "## Rung 7",
+        "## The merge request description",
+        "## Still forbidden",
+    ] {
+        assert!(page.contains(heading), "unattended page is missing the `{heading}` section");
+    }
+
+    assert!(
+        section(page, "## Rung 7").contains(".pycoati-accept.toml"),
+        "rung 7 must say the agent writes the accept file"
+    );
+    assert!(
+        section(page, "## Rung 7").contains("schema_version = \"1\""),
+        "an agent creating the accept file must be told what makes it parse"
+    );
+    assert!(
+        section(page, "## Rung 7").contains("fingerprint"),
+        "an agent-written accept entry must be pinned to the test body"
+    );
+    assert!(
+        section(page, "## Rung 6").contains("commit message"),
+        "a design call made without a human must be explained where the reviewer reads it"
+    );
+
+    let forbidden = section(page, "## Still forbidden");
+    for kept in ["skip", "xfail", "assertion", "--top-suspicious"] {
+        assert!(forbidden.contains(kept), "`{kept}` must stay forbidden: {forbidden}");
+    }
+}
+
+/// The unattended page changes rules; it does not restate the ladder. An
+/// agent that reads only this page must be sent to the one that has it.
+#[test]
+fn unattended_page_builds_on_remediate() {
+    let applies = section(unattended_page(), "## When this page applies");
+    assert!(applies.contains("pycoati guide remediate"), "{applies}");
 }
 
 #[test]
@@ -336,6 +415,7 @@ fn every_breadcrumb_points_at_a_real_page() {
         ("analyze", analyze_page()),
         ("remediate", remediate_page()),
         ("plan", plan_page()),
+        ("unattended", unattended_page()),
     ] {
         for (index, _) in page.match_indices("pycoati guide ") {
             let rest = &page[index + "pycoati guide ".len()..];
@@ -344,7 +424,7 @@ fn every_breadcrumb_points_at_a_real_page() {
                 continue; // a bare `pycoati guide` mention, which is valid
             }
             assert!(
-                ["setup", "analyze", "remediate", "plan"].contains(&target.as_str()),
+                ["setup", "analyze", "remediate", "plan", "unattended"].contains(&target.as_str()),
                 "{name} references a page that does not exist: `pycoati guide {target}`"
             );
             found += 1;

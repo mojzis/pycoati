@@ -13,6 +13,14 @@ draft edit, not a "small obvious one first", not a branch you plan to show
 later. Zero file modifications exist between finishing analysis and receiving
 approval.
 
+One kind of run has no human to ask: a scheduled agent that delivers its
+changes as a merge request, which a human reviews before it merges. There the
+review of the merge request is the approval. If that is your run, read this
+page, then run `pycoati guide unattended`: it says which rules here change
+(this gate, rungs 6 and 7, who writes the accept file, where the report goes)
+and which do not. In every other run the gate
+stands as written.
+
 The report must contain, for every finding:
 
 - `nodeid`, `file`, and `line`.

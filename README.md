@@ -39,7 +39,7 @@ pycoati . --format pretty
 pycoati . --static-only
 ```
 
-Key flags: `--format <json|pretty>`, `--output <PATH>`, `--tests-dir <PATH>`,
+Key flags: `--format <json|pretty|summary>`, `--output <PATH>`, `--tests-dir <PATH>`,
 `--static-only`, `--no-coverage`, `--top-suspicious <N>`,
 `--project-package <NAME>`, `--python <CMD>`, `--pytest-args <STR>`,
 `--member-cwd <root|member>`, `--accept-file <PATH>`, `--no-accept`,
@@ -130,6 +130,7 @@ pycoati guide
 pycoati guide setup
 pycoati guide analyze
 pycoati guide remediate
+pycoati guide unattended
 pycoati guide plan
 ```
 
@@ -138,12 +139,14 @@ pycoati guide plan
 | `setup` | Configuration surface, how to run the scan, where `inventory.json` lands. |
 | `analyze` | Field reference for every key in the inventory, plus the anti-pattern taxonomy and its detection heuristics. |
 | `remediate` | The remedy ladder, the human-approval gate, and the "do not" list. |
+| `unattended` | What changes in `remediate` for a scheduled run with no human present, where a merge request is the approval gate. |
 | `plan` | `pycoati plan`: its cost model, flags, the plan payload's fields, and how to execute a plan. |
 
 With no argument, the page is chosen from the current directory: `analyze` when
 an `inventory.json` is present there, otherwise `setup`. `remediate` is never
 auto-selected — reach it via the `analyze` page's breadcrumb or by name — and
-neither is `plan`, which sits outside the audit workflow.
+neither are `unattended`, which `remediate` points to, and `plan`, which sits
+outside the audit workflow.
 
 The subcommands shadow directories of the same name: if you have a `./guide`
 or `./plan` directory to audit, write `pycoati ./guide` or `pycoati ./plan`.

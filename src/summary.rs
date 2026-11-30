@@ -1,0 +1,248 @@
+//! Compact plain-text view of an [`crate::Inventory`], for briefing an agent.
+//!
+//! The JSON inventory is too large to paste into a prompt; this is the part of
+//! it that picks the work. Per project (or workspace member): the suite
+//! figures and what actually ran, the suspicious shortlist with scores, the
+//! slow tests, and the accept entries that have gone stale.
+//!
+//! Pure function, like [`crate::pretty`]: no I/O, no color. It carries no
+//! evidence — an agent confirming a finding still reads the JSON.
+//!
+//! ```text
+//! pycoati summary — <basename>                 # or `<basename> (<project name>)`
+//! tests 42, runtime 3.42s, coverage 87.50%, ran_pytest true, ran_coverage true
+//! top suspicious tests (2):
+//!   0.85  tests/test_a.py::test_one
+//!   0.40  tests/test_a.py::test_two
+//! slowest tests, 1.00s and over (1):          # omitted when empty
+//!   3.21s  tests/test_a.py::test_slow
+//! stale accept entries (1):                    # omitted when empty
+//!   tests/test_a.py::test_old — zero_asserts [unknown_test]
+//! ```
+//!
+//! A workspace gets a `pycoati summary — <root> (N members)` title, then one
+//! such block per member under a `## <member>` line.
+
+use std::fmt::Write as _;
+
+use crate::{Inventory, WorkspaceInventory};
+
+/// A test this slow or slower is listed under "slowest tests".
+///
+/// `suite.slowest_tests` is the 20 longest durations whatever they are, so on
+/// a fast suite it is 20 tests of a few milliseconds. The floor keeps those
+/// out of a view whose point is to be short.
+const SLOW_TEST_SECONDS: f64 = 1.0;
+
+/// Render one project's summary, title included.
+pub fn render(inv: &Inventory) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "pycoati summary — {}", inv.project.display_name());
+    render_body(&mut out, inv);
+    out
+}
+
+/// Render a workspace summary: a title, then one block per member.
+pub fn render_workspace(ws: &WorkspaceInventory) -> String {
+    let mut out = String::new();
+    let basename = ws.workspace_root.file_name().and_then(|n| n.to_str()).unwrap_or("workspace");
+    let _ = writeln!(out, "pycoati summary — {basename} ({} members)", ws.members.len());
+    for inv in &ws.members {
+        let _ = writeln!(out, "\n## {}", inv.project.display_name());
+        render_body(&mut out, inv);
+    }
+    out
+}
+
+fn render_body(out: &mut String, inv: &Inventory) {
+    let or_na = |value: Option<String>| value.unwrap_or_else(|| "n/a".to_string());
+    let _ = writeln!(
+        out,
+        "tests {}, runtime {}, coverage {}, ran_pytest {}, ran_coverage {}",
+        or_na(inv.suite.test_count.map(|n| n.to_string())),
+        or_na(inv.suite.runtime_seconds.map(|s| format!("{s:.2}s"))),
+        or_na(inv.suite.line_coverage_pct.map(|c| format!("{c:.2}%"))),
+        inv.tool.ran_pytest,
+        inv.tool.ran_coverage,
+    );
+
+    let shortlist: Vec<_> = inv.shortlisted_tests().collect();
+    let _ = writeln!(out, "top suspicious tests ({}):", shortlist.len());
+    for test in shortlist {
+        let _ = writeln!(out, "  {:.2}  {}", test.suspicion_score, test.nodeid);
+    }
+
+    let slow: Vec<_> =
+        inv.suite.slowest_tests.iter().filter(|t| t.seconds >= SLOW_TEST_SECONDS).collect();
+    if !slow.is_empty() {
+        let _ = writeln!(out, "slowest tests, {SLOW_TEST_SECONDS:.2}s and over ({}):", slow.len());
+        for test in slow {
+            let _ = writeln!(out, "  {:.2}s  {}", test.seconds, test.nodeid);
+        }
+    }
+
+    let stale = &inv.accepted.stale;
+    if !stale.is_empty() {
+        let _ = writeln!(out, "stale accept entries ({}):", stale.len());
+        for entry in stale {
+            let _ = writeln!(out, "  {} — {} [{}]", entry.test, entry.signal, entry.status);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Accepted, Project, SlowTest, StaleAcceptance, Suite, SutCalls, TestRecord, ToolInfo,
+        TopSuspicious,
+    };
+    use std::path::PathBuf;
+
+    fn inventory(path: &str, name: &str) -> Inventory {
+        Inventory {
+            schema_version: "3".to_string(),
+            project: Project { path: PathBuf::from(path), name: name.to_string() },
+            suite: Suite {
+                test_count: None,
+                runtime_seconds: None,
+                line_coverage_pct: None,
+                slowest_tests: Vec::new(),
+            },
+            files: Vec::new(),
+            test_functions: Vec::new(),
+            sut_calls: SutCalls { by_name: Vec::new(), top_called: Vec::new() },
+            top_suspicious: TopSuspicious { test_functions: Vec::new(), files: Vec::new() },
+            accepted: Accepted::none(false),
+            tool: ToolInfo::with_runtime(false, false),
+        }
+    }
+
+    fn test_record(nodeid: &str, score: f64) -> TestRecord {
+        TestRecord {
+            nodeid: nodeid.to_string(),
+            file: PathBuf::from("tests/x.py"),
+            line: 1,
+            assertion_count: 0,
+            only_asserts_on_mock: false,
+            mock_assertion_count: 0,
+            patch_decorator_count: 0,
+            patch_call_count: 0,
+            mock_construction_count: 0,
+            stubs_count: 0,
+            setup_to_assertion_ratio: 0.0,
+            external_verification_count: 0,
+            helper_assertion_count: 0,
+            called_names: Vec::new(),
+            smell_hits: Vec::new(),
+            suspicion_score: score,
+            fingerprint: None,
+            accepted_signals: Vec::new(),
+        }
+    }
+
+    fn slow(nodeid: &str, seconds: f64) -> SlowTest {
+        SlowTest { nodeid: nodeid.to_string(), seconds }
+    }
+
+    #[test]
+    fn a_static_scan_with_no_findings_is_three_lines() {
+        assert_eq!(
+            render(&inventory("/work/demo", "demo")),
+            "pycoati summary — demo\n\
+             tests n/a, runtime n/a, coverage n/a, ran_pytest false, ran_coverage false\n\
+             top suspicious tests (0):\n"
+        );
+    }
+
+    #[test]
+    fn a_full_run_renders_every_section() {
+        let mut inv = inventory("/work/demo", "demo");
+        inv.suite = Suite {
+            test_count: Some(42),
+            runtime_seconds: Some(3.417),
+            line_coverage_pct: Some(87.5),
+            slowest_tests: vec![slow("tests/x.py::test_slow", 3.214)],
+        };
+        inv.tool = ToolInfo::with_runtime(true, true);
+        inv.test_functions = vec![
+            test_record("tests/x.py::test_two", 0.4),
+            test_record("tests/x.py::test_one", 0.85),
+        ];
+        inv.top_suspicious.test_functions =
+            vec!["tests/x.py::test_one".to_string(), "tests/x.py::test_two".to_string()];
+        inv.accepted.stale = vec![StaleAcceptance {
+            test: "tests/x.py::test_old".to_string(),
+            signal: "zero_asserts".to_string(),
+            reason: "smoke".to_string(),
+            status: "unknown_test".to_string(),
+            detail: "no such test".to_string(),
+        }];
+
+        assert_eq!(
+            render(&inv),
+            "pycoati summary — demo\n\
+             tests 42, runtime 3.42s, coverage 87.50%, ran_pytest true, ran_coverage true\n\
+             top suspicious tests (2):\n\
+             \x20 0.85  tests/x.py::test_one\n\
+             \x20 0.40  tests/x.py::test_two\n\
+             slowest tests, 1.00s and over (1):\n\
+             \x20 3.21s  tests/x.py::test_slow\n\
+             stale accept entries (1):\n\
+             \x20 tests/x.py::test_old — zero_asserts [unknown_test]\n"
+        );
+    }
+
+    #[test]
+    fn tests_under_the_floor_are_not_slow() {
+        let mut inv = inventory("/work/demo", "demo");
+        inv.suite.slowest_tests = vec![
+            slow("tests/x.py::test_at_floor", SLOW_TEST_SECONDS),
+            slow("tests/x.py::test_quick", 0.99),
+        ];
+        let out = render(&inv);
+        assert!(out
+            .contains("slowest tests, 1.00s and over (1):\n  1.00s  tests/x.py::test_at_floor\n"));
+        assert!(!out.contains("test_quick"), "got: {out}");
+    }
+
+    #[test]
+    fn a_suite_with_only_quick_tests_has_no_slow_section() {
+        let mut inv = inventory("/work/demo", "demo");
+        inv.suite.slowest_tests = vec![slow("tests/x.py::test_quick", 0.02)];
+        assert!(!render(&inv).contains("slowest"), "the section is dropped, not left empty");
+    }
+
+    #[test]
+    fn the_title_adds_the_project_name_when_it_differs_from_the_directory() {
+        let out = render(&inventory("/work/checkout", "thunder_pkg"));
+        assert!(out.starts_with("pycoati summary — checkout (thunder_pkg)\n"), "got: {out}");
+    }
+
+    #[test]
+    fn a_workspace_gets_a_title_and_one_block_per_member() {
+        let mut second = inventory("/ws/packages/pkg_b", "pkg-b");
+        second.test_functions = vec![test_record("tests/b.py::test_b", 0.5)];
+        second.top_suspicious.test_functions = vec!["tests/b.py::test_b".to_string()];
+        let ws = WorkspaceInventory {
+            schema_version: "3".to_string(),
+            workspace_root: PathBuf::from("/ws"),
+            members: vec![inventory("/ws/packages/pkg_a", "pkg_a"), second],
+            tool: ToolInfo::with_runtime(false, false),
+        };
+
+        assert_eq!(
+            render_workspace(&ws),
+            "pycoati summary — ws (2 members)\n\
+             \n\
+             ## pkg_a\n\
+             tests n/a, runtime n/a, coverage n/a, ran_pytest false, ran_coverage false\n\
+             top suspicious tests (0):\n\
+             \n\
+             ## pkg_b (pkg-b)\n\
+             tests n/a, runtime n/a, coverage n/a, ran_pytest false, ran_coverage false\n\
+             top suspicious tests (1):\n\
+             \x20 0.50  tests/b.py::test_b\n"
+        );
+    }
+}

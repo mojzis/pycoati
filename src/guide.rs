@@ -5,7 +5,7 @@
 //! with [`include_str!`] at compile time. The same bytes serve the CLI and any
 //! docs site that later renders the files from the repo.
 //!
-//! Four pages, each ending in a single `next:` breadcrumb so an agent is
+//! Five pages, each ending in a single `next:` breadcrumb so an agent is
 //! always one command away from the right instructions:
 //!
 //! - [`SETUP`] — configure and run the scan.
@@ -13,6 +13,8 @@
 //! - [`REMEDIATE`] — the remedy ladder and the human-approval gate.
 //! - [`PLAN`] — `pycoati plan`, a side trip off the audit workflow: how to
 //!   spread a monorepo's pytest runs over parallel lanes.
+//! - [`UNATTENDED`] — what changes on the `remediate` page when no human is
+//!   present and a merge request is the review gate.
 //!
 //! `tests/guide_schema_drift.rs` asserts every serialized inventory field is
 //! documented on the `analyze` page, and every plan field on the `plan` page;
@@ -33,6 +35,9 @@ pub const REMEDIATE: &str = include_str!("../docs/src/guide/remediate.md");
 /// Plan page: `pycoati plan`, its flags, and the plan payload's fields.
 pub const PLAN: &str = include_str!("../docs/src/guide/plan.md");
 
+/// Unattended page: the `remediate` rules a merge-request run changes.
+pub const UNATTENDED: &str = include_str!("../docs/src/guide/unattended.md");
+
 /// Inventory filename the guide tells the agent to write, and the one
 /// [`detect_page`] looks for. pycoati itself has no default output path —
 /// this is the convention the `setup` page establishes.
@@ -45,6 +50,7 @@ pub enum Page {
     Analyze,
     Remediate,
     Plan,
+    Unattended,
 }
 
 impl Page {
@@ -55,6 +61,7 @@ impl Page {
             Self::Analyze => ANALYZE,
             Self::Remediate => REMEDIATE,
             Self::Plan => PLAN,
+            Self::Unattended => UNATTENDED,
         }
     }
 }
@@ -69,7 +76,9 @@ impl Page {
 /// [`Page::Remediate`] is never auto-selected. Deciding from the filesystem
 /// that analysis has finished would be guesswork, so the page is reachable
 /// only via the `analyze` breadcrumb or an explicit argument. [`Page::Plan`]
-/// is a side trip off the audit workflow and is only ever asked for by name.
+/// is a side trip off the audit workflow and is only ever asked for by name,
+/// and so is [`Page::Unattended`]: whether a human is present is not something
+/// the filesystem says.
 ///
 /// Detection never fails: every error path degrades to [`Page::Setup`], which
 /// is the page that explains how to produce the missing inventory.
@@ -176,21 +185,23 @@ mod tests {
     }
 
     #[test]
-    fn detect_page_never_returns_remediate() {
+    fn detect_page_only_returns_setup_or_analyze() {
         let empty = TempDir::new().expect("tempdir");
         let full = dir_with(INVENTORY_FILENAME, r#"{"schema_version":"2"}"#);
         for dir in [empty.path(), full.path()] {
             assert_ne!(detect_page(dir), Page::Remediate);
+            assert_ne!(detect_page(dir), Page::Unattended);
         }
     }
 
     #[test]
     fn each_page_text_is_distinct_and_non_empty() {
-        let pages = [Page::Setup, Page::Analyze, Page::Remediate, Page::Plan];
+        let pages = [Page::Setup, Page::Analyze, Page::Remediate, Page::Plan, Page::Unattended];
         for page in pages {
             assert!(!page.text().is_empty(), "{page:?} page is empty");
         }
-        assert_ne!(Page::Setup.text(), Page::Analyze.text());
-        assert_ne!(Page::Analyze.text(), Page::Remediate.text());
+        let distinct: std::collections::BTreeSet<&str> =
+            pages.iter().map(|page| page.text()).collect();
+        assert_eq!(distinct.len(), pages.len(), "two pages share the same text");
     }
 }

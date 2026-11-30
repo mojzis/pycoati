@@ -85,9 +85,14 @@ pycoati . --format pretty
 
 - `--output <PATH>` / `-o` — write to this file instead of stdout. Files are
   written with no trailing newline. Default: stdout.
-- `--format <json|pretty>` — `json` is the structured inventory and the only
-  format this guide can read. `pretty` is an aligned-column terminal view for
-  humans. Default: `json`.
+- `--format <json|pretty|summary>` — `json` is the structured inventory and
+  the only format this guide can read. `pretty` is an aligned-column terminal
+  view for humans. `summary` is a few lines per project, or per workspace
+  member, small enough to paste into an agent's prompt: test count, runtime,
+  coverage, `ran_pytest` and `ran_coverage`, the `top_suspicious` tests with
+  their scores, the `slowest_tests` entries of 1 second and over, and the
+  `accepted.stale` entries. It picks the work and carries no evidence; confirm
+  findings from the JSON. Default: `json`.
 - `--tests-dir <PATH>` — override test discovery root. Default: every entry of
   `testpaths` in `<path>/pyproject.toml`, relative to `<path>` — a list, or a
   string split on whitespace as pytest does. Glob entries (`src/*/tests`) are

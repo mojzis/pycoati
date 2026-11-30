@@ -113,12 +113,7 @@ fn render_title(out: &mut String, project: &Project) {
     // (the two routinely disagree: `zazzy-thunder` checkout, `thunder_pkg`
     // package). When `project.path` has no `file_name()` (e.g. it's the
     // filesystem root), fall back to the project name as the primary.
-    let basename = project.path.file_name().and_then(|n| n.to_str()).unwrap_or(&project.name);
-    let title = if basename == project.name {
-        format!("pycoati audit — {basename}")
-    } else {
-        format!("pycoati audit — {basename} ({})", project.name)
-    };
+    let title = format!("pycoati audit — {}", project.display_name());
     // The em-dash is a single Unicode char counted via `chars().count()` so
     // multi-byte chars do not over-extend the underline.
     let underline_len = title.chars().count();
@@ -170,17 +165,8 @@ fn render_top_tests(out: &mut String, inv: &Inventory, top_n: usize) {
         return;
     }
 
-    // Index test records by nodeid for O(1) lookup.
-    let by_nodeid: BTreeMap<&str, &TestRecord> =
-        inv.test_functions.iter().map(|t| (t.nodeid.as_str(), t)).collect();
-
-    let rows: Vec<TestRow> = inv
-        .top_suspicious
-        .test_functions
-        .iter()
-        .take(top_n)
-        .filter_map(|nodeid| by_nodeid.get(nodeid.as_str()).map(|t| build_test_row(nodeid, t)))
-        .collect();
+    let rows: Vec<TestRow> =
+        inv.shortlisted_tests().take(top_n).map(|t| build_test_row(&t.nodeid, t)).collect();
 
     if rows.is_empty() {
         out.push_str("  (none)\n");
