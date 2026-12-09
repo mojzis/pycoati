@@ -656,7 +656,7 @@ fn body_has_real_assertion(
         return true;
     }
     let mut blocks = Vec::new();
-    collect_raises_blocks(body, source, &mut blocks);
+    collect_raises_blocks(body, source, imports, &mut blocks);
     collect_checking_blocks(body, source, imports, &mut blocks);
     if !blocks.is_empty() {
         return true;
@@ -690,19 +690,32 @@ fn collect_checking_blocks<'a>(
     imports: &ImportMap,
     out: &mut Vec<Node<'a>>,
 ) {
+    collect_with_blocks(node, source, out, |chain| {
+        is_checking_context_manager(&canonicalize_called_name(chain, imports))
+    });
+}
+
+/// Collect every `with_statement` in the subtree that has at least one item
+/// whose call-head chain satisfies `opens`. Each statement is collected
+/// once, however many of its items match.
+fn collect_with_blocks<'a>(
+    node: Node<'a>,
+    source: &[u8],
+    out: &mut Vec<Node<'a>>,
+    opens: impl Fn(&str) -> bool,
+) {
     let mut withs: Vec<Node<'a>> = Vec::new();
     collect_descendants(node, "with_statement", &mut withs);
     out.extend(withs.into_iter().filter(|w| {
-        with_item_calls(*w).into_iter().any(|call| {
-            call_head_chain(call, source).is_some_and(|chain| {
-                is_checking_context_manager(&canonicalize_called_name(&chain, imports))
-            })
-        })
+        with_item_calls(*w)
+            .into_iter()
+            .any(|call| call_head_chain(call, source).is_some_and(|chain| opens(&chain)))
     }));
 }
 
 /// The context-manager calls a `with_statement` opens, one per item,
-/// unwrapping `as` targets: `with a(), b() as x:` yields `a()` and `b()`.
+/// unwrapping `as` targets and redundant parentheses: `with a(), b() as x:`
+/// yields `a()` and `b()`, and `with (a()):` yields `a()`.
 fn with_item_calls(with_stmt: Node<'_>) -> Vec<Node<'_>> {
     let mut cursor = with_stmt.walk();
     let Some(clause) = with_stmt.children(&mut cursor).find(|c| c.kind() == "with_clause") else {
@@ -713,11 +726,18 @@ fn with_item_calls(with_stmt: Node<'_>) -> Vec<Node<'_>> {
         .named_children(&mut item_cursor)
         .filter(|item| item.kind() == "with_item")
         .filter_map(|item| item.child_by_field_name("value"))
-        .filter_map(|value| match value.kind() {
-            "call" => Some(value),
-            "as_pattern" => value.named_child(0).filter(|n| n.kind() == "call"),
-            _ => None,
+        .map(|value| match value.kind() {
+            "as_pattern" => value.named_child(0).unwrap_or(value),
+            _ => value,
         })
+        .map(|mut value| {
+            while value.kind() == "parenthesized_expression" {
+                let Some(inner) = value.named_child(0) else { break };
+                value = inner;
+            }
+            value
+        })
+        .filter(|value| value.kind() == "call")
         .collect();
     calls
 }
@@ -1096,8 +1116,11 @@ fn tally_assertions<'a>(
     let mut checking_blocks: Vec<Node<'a>> = Vec::new();
     if let Some(body_node) = body {
         collect_asserts(body_node, &mut asserts);
-        collect_raises_blocks(body_node, source, &mut raises_blocks);
+        collect_raises_blocks(body_node, source, imports, &mut raises_blocks);
         collect_checking_blocks(body_node, source, imports, &mut checking_blocks);
+        // A `with` that opens both a raises and a checking context manager
+        // is one assertion site, credited as the raises block.
+        checking_blocks.retain(|c| !raises_blocks.iter().any(|r| r.id() == c.id()));
     }
     // Both reuse the body's `calls` vector instead of rewalking the tree.
     let mut unittest_asserts: Vec<Node<'a>> = Vec::new();
@@ -2052,22 +2075,32 @@ fn collect_bare_mock_asserts<'a>(calls: &[Node<'a>], source: &[u8], out: &mut Ve
     }));
 }
 
-/// Collect every `with_statement` in the subtree whose context manager is a
-/// call to `pytest.raises(...)` or bare `raises(...)`. These are treated as
-/// effective assertions (a pytest test passes when the expected exception is
-/// raised inside the block, so the `with` line is the assertion site).
+/// Collect every `with_statement` in the subtree that opens
+/// `pytest.raises(...)` on one of its items. These are treated as effective
+/// assertions (a pytest test passes when the expected exception is raised
+/// inside the block, so the `with` line is the assertion site). Each
+/// statement counts once, however many of its items are raises calls.
+fn collect_raises_blocks<'a>(
+    node: Node<'a>,
+    source: &[u8],
+    imports: &ImportMap,
+    out: &mut Vec<Node<'a>>,
+) {
+    collect_with_blocks(node, source, out, |chain| is_pytest_raises(chain, imports));
+}
+
+/// True iff a call-head chain names pytest's `raises`: resolved through the
+/// import map (`pt.raises` under `import pytest as pt`, `expect_error` under
+/// `from pytest import raises as expect_error`), or spelled as a bare
+/// `raises` that no import in the file binds.
 ///
-/// Bare `raises` matches `from pytest import raises` usage; the tiny
-/// false-positive risk (an unrelated `raises()` context manager) is accepted
-/// for the UX win on the very common pytest pattern.
-fn collect_raises_blocks<'a>(node: Node<'a>, source: &[u8], out: &mut Vec<Node<'a>>) {
-    let mut withs: Vec<Node<'a>> = Vec::new();
-    collect_descendants(node, "with_statement", &mut withs);
-    for w in withs {
-        if with_statement_is_pytest_raises(w, source) {
-            out.push(w);
-        }
-    }
+/// An unbound bare `raises` (star import, injected name) is taken to be
+/// pytest's; the tiny false-positive risk (an unrelated `raises()` context
+/// manager) is accepted for the UX win on the very common pytest pattern.
+/// A `raises` the file imports from somewhere else is not pytest's.
+fn is_pytest_raises(chain: &str, imports: &ImportMap) -> bool {
+    canonicalize_called_name(chain, imports) == "pytest.raises"
+        || (chain == "raises" && !imports.aliases.contains_key("raises"))
 }
 
 /// Collect every `call_expression` in `calls` whose dotted call-head matches
@@ -2119,59 +2152,6 @@ fn is_unittest_assert_method(name: &str) -> bool {
     match rest.as_bytes().first() {
         None => true,
         Some(b) => b.is_ascii_uppercase(),
-    }
-}
-
-/// Decide whether a `with_statement` opens a `pytest.raises(...)` or bare
-/// `raises(...)` context manager. Examines the first `with_item` only —
-/// chained items like `with pytest.raises(X), pytest.raises(Y):` would each
-/// be a single block; multiple `with`-statements are how pytest tests
-/// actually express multiple expected exceptions in series.
-fn with_statement_is_pytest_raises(with_stmt: Node<'_>, source: &[u8]) -> bool {
-    let mut cursor = with_stmt.walk();
-    let Some(clause) = with_stmt.named_children(&mut cursor).find(|c| c.kind() == "with_clause")
-    else {
-        return false;
-    };
-    let mut clause_cursor = clause.walk();
-    let Some(item) = clause.named_children(&mut clause_cursor).find(|c| c.kind() == "with_item")
-    else {
-        return false;
-    };
-    let Some(value) = item.named_child(0) else {
-        return false;
-    };
-    // `with raises(X) as ei:` wraps the call in an `as_pattern`.
-    let call_node = match value.kind() {
-        "call" => value,
-        "as_pattern" => match value.named_child(0) {
-            Some(n) if n.kind() == "call" => n,
-            _ => return false,
-        },
-        _ => return false,
-    };
-    let Some(func) = call_node.child_by_field_name("function") else {
-        return false;
-    };
-    call_function_is_pytest_raises(func, source)
-}
-
-/// Match `pytest.raises` (attribute) or bare `raises` (identifier).
-fn call_function_is_pytest_raises(func: Node<'_>, source: &[u8]) -> bool {
-    match func.kind() {
-        "identifier" => func.utf8_text(source).ok() == Some("raises"),
-        "attribute" => {
-            let obj = func.child_by_field_name("object");
-            let attr = func.child_by_field_name("attribute");
-            matches!(
-                (
-                    obj.and_then(|n| n.utf8_text(source).ok()),
-                    attr.and_then(|n| n.utf8_text(source).ok())
-                ),
-                (Some("pytest"), Some("raises"))
-            )
-        }
-        _ => false,
     }
 }
 
@@ -3588,6 +3568,167 @@ def test_raises_bare():
 ";
         let recs = parse(src);
         assert_eq!(recs[0].assertion_count, 1);
+    }
+
+    /// Issue #53: `pytest.raises` counts on any `with` item, not just the
+    /// first.
+    #[test]
+    fn raises_in_a_later_with_item_counts_as_assertion() {
+        let src = "\
+from contextlib import nullcontext
+import pytest
+
+def test_second():
+    with nullcontext(), pytest.raises(ValueError):
+        int('invalid')
+
+def test_second_bound():
+    with nullcontext() as n, pytest.raises(ValueError) as exc_info:
+        int('invalid')
+";
+        let recs = parse(src);
+        assert_eq!(recs[0].assertion_count, 1);
+        assert!(!recs[0].only_asserts_on_mock);
+        assert_eq!(recs[1].assertion_count, 1);
+    }
+
+    /// Parenthesized `with` items, grouped or single, are unwrapped.
+    #[test]
+    fn parenthesized_raises_items_count_as_assertion() {
+        let src = "\
+from contextlib import nullcontext
+import pytest
+
+def test_group():
+    with (nullcontext() as n, pytest.raises(ValueError) as e):
+        int('invalid')
+
+def test_single_parenthesized():
+    with (pytest.raises(ValueError)):
+        int('invalid')
+";
+        let recs = parse(src);
+        assert_eq!(recs[0].assertion_count, 1);
+        assert_eq!(recs[1].assertion_count, 1);
+    }
+
+    /// A `with` opening both `pytest.raises` and `pytest.warns` is one
+    /// assertion site in either item order, not a raises block plus a
+    /// helper assertion.
+    #[test]
+    fn with_raises_and_warns_counts_once() {
+        let src = "\
+import pytest
+
+def test_raises_first():
+    with pytest.raises(ValueError), pytest.warns(UserWarning):
+        do_thing()
+
+def test_warns_first():
+    with pytest.warns(UserWarning), pytest.raises(ValueError):
+        do_thing()
+";
+        for rec in parse(src) {
+            assert_eq!(rec.assertion_count, 1, "{}", rec.nodeid);
+            assert_eq!(rec.helper_assertion_count, 0, "{}", rec.nodeid);
+        }
+    }
+
+    /// A same-file helper whose only check is an aliased raises block in a
+    /// later `with` item is a verifying helper.
+    #[test]
+    fn helper_with_aliased_raises_in_later_item_verifies() {
+        let src = "\
+from contextlib import nullcontext
+import pytest as pt
+
+def check_rejects(value):
+    with nullcontext(), pt.raises(ValueError):
+        int(value)
+
+def test_uses_helper():
+    check_rejects('invalid')
+";
+        let recs = parse(src);
+        assert_eq!(recs[0].assertion_count, 0);
+        assert_eq!(recs[0].helper_assertion_count, 1);
+    }
+
+    /// Issue #53: one `with` statement is one assertion site, however many
+    /// of its items are raises calls.
+    #[test]
+    fn with_statement_with_two_raises_items_counts_once() {
+        let src = "\
+import pytest
+
+def test_two_items():
+    with pytest.raises(ValueError), pytest.raises(KeyError):
+        do_thing()
+";
+        assert_eq!(parse(src)[0].assertion_count, 1);
+    }
+
+    /// Issue #53: the raises callee is resolved through the import map.
+    #[test]
+    fn aliased_pytest_raises_counts_as_assertion() {
+        let src = "\
+import pytest as pt
+from pytest import raises as expect_error
+
+def test_aliased_module():
+    with pt.raises(ValueError):
+        int('invalid')
+
+def test_aliased_import():
+    with expect_error(ValueError) as exc_info:
+        int('invalid')
+";
+        let recs = parse(src);
+        assert_eq!(recs[0].assertion_count, 1);
+        assert_eq!(recs[1].assertion_count, 1);
+    }
+
+    /// A name that merely looks like an alias but resolves elsewhere is not
+    /// pytest's `raises`.
+    #[test]
+    fn unrelated_aliased_context_manager_is_not_a_raises_block() {
+        let src = "\
+from contextlib import suppress as expect_error
+import mylib as pt
+
+def test_suppress():
+    with expect_error(ValueError):
+        do_thing()
+
+def test_other_module():
+    with pt.raises(ValueError):
+        do_thing()
+";
+        let recs = parse(src);
+        assert_eq!(recs[0].assertion_count, 0);
+        assert_eq!(recs[1].assertion_count, 0);
+    }
+
+    /// The spelling `pytest.raises` / `raises` is not enough when the file's
+    /// imports bind that name to something other than pytest.
+    #[test]
+    fn raises_spelling_bound_to_another_module_is_not_a_raises_block() {
+        let src = "\
+import mylib as pytest
+
+def test_shadowed_module():
+    with pytest.raises(ValueError):
+        do_thing()
+";
+        assert_eq!(parse(src)[0].assertion_count, 0);
+        let src = "\
+from mylib import raises
+
+def test_foreign_raises():
+    with raises(ValueError):
+        do_thing()
+";
+        assert_eq!(parse(src)[0].assertion_count, 0);
     }
 
     #[test]
