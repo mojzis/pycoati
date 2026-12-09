@@ -13,12 +13,17 @@
 //! [`crate::TestRecord::helper_assertion_count`], kept apart from the
 //! syntactic `assertion_count` the way `external_verification_count` is.
 //!
-//! Two sources, both deliberately closed:
+//! Three sources, all deliberately closed:
 //!
 //! * **known library helpers**, listed here and matched against call heads
 //!   *canonicalized* through the file's import map — so
 //!   `import numpy as np; np.testing.assert_allclose(...)` and
 //!   `from pandas.testing import assert_frame_equal` both resolve;
+//! * **guarded raises** — `raise AssertionError` under a condition, which is
+//!   an `assert` spelled out. Not a call, but the same kind of site as
+//!   `pytest.fail` under an `if`, so it is counted with the helpers. The
+//!   parser credits one only when it is conditional and its failure can
+//!   reach pytest;
 //! * **same-file helpers** — a module-level function, or a method of the
 //!   test's own class, whose body holds a non-mock effective assertion. The
 //!   parser follows one level of indirection and no further: no imports, no
@@ -45,6 +50,37 @@ pub const FAILING_CALLS: &[&str] = &["pytest.fail"];
 /// something specific — the warning-shaped siblings of `pytest.raises`,
 /// counted per `with` block in the same way.
 pub const CHECKING_CONTEXT_MANAGERS: &[&str] = &["pytest.warns", "pytest.deprecated_call"];
+
+/// The exception a guarded `raise` must name to count as verification:
+/// `if actual != expected: raise AssertionError(...)` is an `assert` written
+/// out by hand. Only the built-in is recognised — a subclass or any other
+/// exception type is not, whatever it is called.
+pub const FAILING_EXCEPTION: &str = "AssertionError";
+
+/// Exception classes an `except` clause can name to catch a
+/// [`FAILING_EXCEPTION`]: the class itself and its two built-in bases.
+pub const ASSERTION_CATCHING_EXCEPTIONS: &[&str] =
+    &[FAILING_EXCEPTION, "Exception", "BaseException"];
+
+/// The module the built-in exceptions can be spelled through.
+const BUILTINS_PREFIX: &str = "builtins.";
+
+/// True iff a canonical name is the built-in `AssertionError`, bare or as
+/// `builtins.AssertionError`.
+pub fn is_failing_exception(canonical: &str) -> bool {
+    without_builtins_prefix(canonical) == FAILING_EXCEPTION
+}
+
+/// `builtins.X` → `X`; anything else unchanged.
+fn without_builtins_prefix(canonical: &str) -> &str {
+    canonical.strip_prefix(BUILTINS_PREFIX).unwrap_or(canonical)
+}
+
+/// True iff an `except` clause naming `canonical` catches an
+/// `AssertionError`.
+pub fn catches_failing_exception(canonical: &str) -> bool {
+    ASSERTION_CATCHING_EXCEPTIONS.contains(&without_builtins_prefix(canonical))
+}
 
 /// True iff a canonical call-head is a library assertion helper or a
 /// failing call: `numpy.testing.assert_allclose`, `pytest.fail`.
@@ -88,6 +124,25 @@ mod tests {
             "pytest.raises",
         ] {
             assert!(!is_library_assertion_call(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn only_the_builtin_assertion_error_is_a_failing_exception() {
+        assert!(is_failing_exception("AssertionError"));
+        assert!(is_failing_exception("builtins.AssertionError"));
+        assert!(!is_failing_exception("ValueError"));
+        assert!(!is_failing_exception("myproj.AssertionError"));
+        assert!(!is_failing_exception("MyAssertionError"));
+    }
+
+    #[test]
+    fn assertion_error_is_caught_by_itself_and_its_bases() {
+        for c in ["AssertionError", "Exception", "BaseException", "builtins.Exception"] {
+            assert!(catches_failing_exception(c), "{c}");
+        }
+        for c in ["ValueError", "TypeError", "myproj.Exception"] {
+            assert!(!catches_failing_exception(c), "{c}");
         }
     }
 

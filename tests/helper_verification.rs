@@ -33,6 +33,11 @@ fn helper_verified_tests_are_not_assertionless() {
         "test_verified_by_deprecated_call",
         "test_verified_by_pytest_fail",
         "test_verified_by_method_helper",
+        "test_verified_by_guarded_raise",
+        "test_verified_by_bare_guarded_raise",
+        "test_verified_by_raise_after_expected_error",
+        "test_verified_by_raise_in_try_else",
+        "test_verified_by_raising_helper",
     ] {
         let t = recs.get(name).unwrap_or_else(|| panic!("{name} not collected"));
         assert_eq!(t.assertion_count, 0, "{name}: helpers stay out of assertion_count");
@@ -46,7 +51,16 @@ fn helper_verified_tests_are_not_assertionless() {
 #[test]
 fn uncreditable_helpers_leave_the_zero_assert_signal() {
     let recs = records();
-    for name in ["test_unverified_mock_only_helper", "test_unverified_two_levels_deep"] {
+    for name in [
+        "test_unverified_mock_only_helper",
+        "test_unverified_two_levels_deep",
+        "test_unverified_caught_raise",
+        "test_unverified_raise_caught_by_exception",
+        "test_unverified_suppressed_raise",
+        "test_unverified_unconditional_raise",
+        "test_unverified_other_exception_type",
+        "test_unverified_raise_in_uncalled_def",
+    ] {
         let t = recs.get(name).unwrap_or_else(|| panic!("{name} not collected"));
         assert_eq!(t.helper_assertion_count, 0, "{name}");
         assert!(t.verifies_nothing(), "{name}");

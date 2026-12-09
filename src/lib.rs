@@ -238,7 +238,8 @@ pub struct TestRecord {
     /// assertion site in the body: a known library assertion helper
     /// (`numpy.testing.assert_*`, `pandas.testing.assert_*`,
     /// `polars.testing.assert_*`, `pytest.fail`), a `with pytest.warns(...)`
-    /// / `with pytest.deprecated_call()` block, or a call to a same-file
+    /// / `with pytest.deprecated_call()` block, a conditional
+    /// `raise AssertionError` that can reach pytest, or a call to a same-file
     /// helper — a module-level function, or a method of this test's class —
     /// whose own body holds a non-mock assertion. See
     /// `assertion_helpers.rs` for the closed lists.

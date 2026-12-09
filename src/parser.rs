@@ -85,7 +85,10 @@ use anyhow::{Context, Result};
 use tree_sitter::{Node, Parser};
 
 use crate::accept::fingerprint;
-use crate::assertion_helpers::{is_checking_context_manager, is_library_assertion_call};
+use crate::assertion_helpers::{
+    catches_failing_exception, is_checking_context_manager, is_failing_exception,
+    is_library_assertion_call,
+};
 use crate::mock_api::{
     chain_constructs_a_mock, is_mock_api_attribute, is_mock_assert_method,
     is_mock_assertion_helper, is_mock_construction_call, is_mocker_patch_head, is_patch_call,
@@ -638,7 +641,8 @@ fn verifying_helpers(module: Node<'_>, source: &[u8], imports: &ImportMap) -> BT
 
 /// True iff a helper body holds at least one non-mock effective assertion:
 /// an `assert` that does not target the Mock API, a raises block, a library
-/// assertion helper or checking `with` block, or — inside a class — a
+/// assertion helper or checking `with` block, a guarded
+/// `raise AssertionError`, or — inside a class — a
 /// `self.assertXxx(...)` call that does not target the Mock API.
 ///
 /// Calls to *other* same-file helpers are not followed: one level of
@@ -658,6 +662,7 @@ fn body_has_real_assertion(
     let mut blocks = Vec::new();
     collect_raises_blocks(body, source, &mut blocks);
     collect_checking_blocks(body, source, imports, &mut blocks);
+    collect_guarded_raises(body, source, imports, &[], &mut blocks);
     if !blocks.is_empty() {
         return true;
     }
@@ -699,6 +704,180 @@ fn collect_checking_blocks<'a>(
             })
         })
     }));
+}
+
+/// Collect every `raise AssertionError` / `raise AssertionError(...)` in
+/// the subtree that works as an assertion: it runs only under a condition,
+/// and the error it raises can reach pytest. See [`raise_is_guarded`] for
+/// what that means.
+///
+/// Only the built-in exception counts, resolved through the import map —
+/// `builtins.AssertionError` matches, a name imported from elsewhere or
+/// found in one of the `rebound` sets (the test's local bindings, the
+/// module's own `def` / `class` names) does not. A helper body is scanned
+/// with no such sets, so a helper that rebinds the name is still credited.
+fn collect_guarded_raises<'a>(
+    body: Node<'a>,
+    source: &[u8],
+    imports: &ImportMap,
+    rebound: &[&BTreeSet<String>],
+    out: &mut Vec<Node<'a>>,
+) {
+    let mut raises: Vec<Node<'a>> = Vec::new();
+    collect_descendants(body, "raise_statement", &mut raises);
+    out.extend(raises.into_iter().filter(|r| {
+        raised_exception_chain(*r, source).is_some_and(|chain| {
+            !rebound.iter().any(|names| names.contains(dotted_head(&chain)))
+                && is_failing_exception(&canonicalize_called_name(&chain, imports))
+        }) && raise_is_guarded(*r, body, source, imports)
+    }));
+}
+
+/// The dotted name of the exception a `raise_statement` raises, whether it
+/// names the class (`raise E`) or instantiates it (`raise E(...)`), with or
+/// without a `from` cause. `None` for a bare re-raise or any other
+/// expression.
+fn raised_exception_chain(raise: Node<'_>, source: &[u8]) -> Option<String> {
+    let cause = raise.child_by_field_name("cause").map(|c| c.id());
+    let mut cursor = raise.walk();
+    let raised = raise.named_children(&mut cursor).find(|n| Some(n.id()) != cause)?;
+    match raised.kind() {
+        "call" => call_head_chain(raised, source),
+        _ => attribute_chain_text(raised, source),
+    }
+}
+
+/// True iff a `raise AssertionError` inside `body` is conditional and its
+/// error can reach pytest. One ancestor scan up to `body`.
+///
+/// Conditional means some enclosing statement decides whether it runs: an
+/// `if` / `match` / loop, the body of a `try` that has `except` clauses
+/// (the raise follows a statement that was expected to fail), or that `try`'s
+/// `else` clause. An unconditional raise verifies nothing — the test fails
+/// whatever the code under test does — and sitting in an `except` clause
+/// alone is not a condition either: `except E: raise AssertionError` only
+/// renames an error that would have failed the test anyway.
+///
+/// The error cannot reach pytest from a nested `def` / `lambda` / `class`
+/// the test may never run, from a `try` body whose `except` clauses catch
+/// `AssertionError`, or from inside `with contextlib.suppress(...)` or a
+/// block that expects an exception (`with pytest.raises(...)`).
+///
+/// The check is syntactic: the condition itself is not evaluated, so
+/// `if True: raise AssertionError` is credited.
+fn raise_is_guarded(raise: Node<'_>, body: Node<'_>, source: &[u8], imports: &ImportMap) -> bool {
+    let mut guarded = false;
+    // The node one step below `current` on the path down to the raise.
+    let mut below: Option<Node<'_>> = None;
+    let mut current = raise;
+    while let Some(parent) = current.parent() {
+        if parent.id() == body.id() {
+            return guarded;
+        }
+        match parent.kind() {
+            kind if is_nested_scope_kind(kind) => return false,
+            "if_statement" | "match_statement" | "for_statement" | "while_statement" => {
+                guarded = true;
+            }
+            "with_statement"
+                if with_suppresses_errors(parent, source, imports)
+                    || with_expects_an_exception(parent, source) =>
+            {
+                return false;
+            }
+            "try_statement" => {
+                let handlers = except_clauses(parent);
+                if parent.child_by_field_name("body").is_some_and(|b| b.id() == current.id()) {
+                    if handlers.iter().any(|h| except_catches_assertion_error(*h, source, imports))
+                    {
+                        return false;
+                    }
+                    // Conditional only when a statement that may raise
+                    // comes first; `try: raise AssertionError` always runs.
+                    guarded |= !handlers.is_empty() && below.is_some_and(follows_a_statement);
+                } else if current.kind() == "else_clause" {
+                    guarded = true;
+                }
+            }
+            _ => {}
+        }
+        below = Some(current);
+        current = parent;
+    }
+    guarded
+}
+
+/// True iff a statement precedes `node` in its block, comments aside.
+fn follows_a_statement(node: Node<'_>) -> bool {
+    let mut prev = node.prev_named_sibling();
+    while let Some(p) = prev {
+        if p.kind() != "comment" {
+            return true;
+        }
+        prev = p.prev_named_sibling();
+    }
+    false
+}
+
+/// True iff a `with_statement` is a block that expects its body to raise —
+/// `pytest.raises(...)`, or a unittest `assertRaises*` context manager. An
+/// `AssertionError` raised inside is consumed by the block, which already
+/// counts as an assertion of its own where the parser recognises it.
+fn with_expects_an_exception(with_stmt: Node<'_>, source: &[u8]) -> bool {
+    with_statement_is_pytest_raises(with_stmt, source)
+        || with_item_calls(with_stmt).into_iter().any(|call| {
+            call_head_chain(call, source).is_some_and(|chain| {
+                chain.rsplit('.').next().is_some_and(|m| m.starts_with(UNITTEST_RAISES_PREFIX))
+            })
+        })
+}
+
+/// Prefix of the unittest context managers that expect an exception:
+/// `assertRaises`, `assertRaisesRegex`.
+const UNITTEST_RAISES_PREFIX: &str = "assertRaises";
+
+/// True iff a node kind opens a scope the enclosing test may define and
+/// never run.
+fn is_nested_scope_kind(kind: &str) -> bool {
+    matches!(kind, "function_definition" | "lambda" | "class_definition")
+}
+
+/// The `except` / `except*` clauses of a `try_statement`.
+fn except_clauses(try_stmt: Node<'_>) -> Vec<Node<'_>> {
+    let mut cursor = try_stmt.walk();
+    let clauses = try_stmt
+        .children(&mut cursor)
+        .filter(|n| matches!(n.kind(), "except_clause" | "except_group_clause"))
+        .collect();
+    clauses
+}
+
+/// True iff an `except` clause catches `AssertionError`: a bare `except:`,
+/// or one naming `AssertionError`, `Exception` or `BaseException` — alone
+/// or in a tuple, with or without an `as` target. A type expression that is
+/// not a plain dotted name (a call, a subscript, a starred tuple) is assumed
+/// to catch, which under-credits; a plain name of any other spelling is
+/// taken at its word.
+fn except_catches_assertion_error(clause: Node<'_>, source: &[u8], imports: &ImportMap) -> bool {
+    let mut cursor = clause.walk();
+    let Some(mut types) = clause.named_children(&mut cursor).find(|n| n.kind() != "block") else {
+        return true;
+    };
+    if types.kind() == "as_pattern" {
+        match types.named_child(0) {
+            Some(inner) => types = inner,
+            None => return true,
+        }
+    }
+    let catches = |node: Node<'_>| {
+        attribute_chain_text(node, source).is_none_or(|chain| {
+            catches_failing_exception(&canonicalize_called_name(&chain, imports))
+        })
+    };
+    if matches!(types.kind(), "tuple" | "parenthesized_expression") {
+        return any_named_child(types, catches);
+    }
+    catches(types)
 }
 
 /// The context-manager calls a `with_statement` opens, one per item,
@@ -823,7 +1002,7 @@ fn is_in_nested_scope(node: Node<'_>, body: Node<'_>) -> bool {
         if parent.id() == body.id() {
             return false;
         }
-        if matches!(parent.kind(), "function_definition" | "lambda" | "class_definition") {
+        if is_nested_scope_kind(parent.kind()) {
             return true;
         }
         current = parent;
@@ -1081,8 +1260,9 @@ struct AssertionTally<'a> {
 /// * bare `m.assert_*(...)` statements — always mock-targeting.
 ///
 /// Plus helper sites, kept out of `assertion_count`: library assertion
-/// calls, checking `with` blocks, and same-file helpers that themselves
-/// assert. Each is a non-mock assertion.
+/// calls, checking `with` blocks, guarded `raise AssertionError`
+/// statements, and same-file helpers that themselves assert. Each is a
+/// non-mock assertion.
 fn tally_assertions<'a>(
     body: Option<Node<'a>>,
     calls: &[Node<'a>],
@@ -1094,10 +1274,13 @@ fn tally_assertions<'a>(
     let mut asserts: Vec<Node<'a>> = Vec::new();
     let mut raises_blocks: Vec<Node<'a>> = Vec::new();
     let mut checking_blocks: Vec<Node<'a>> = Vec::new();
+    let mut guarded_raises: Vec<Node<'a>> = Vec::new();
     if let Some(body_node) = body {
         collect_asserts(body_node, &mut asserts);
         collect_raises_blocks(body_node, source, &mut raises_blocks);
         collect_checking_blocks(body_node, source, imports, &mut checking_blocks);
+        let rebound = [local_names, class.module_names];
+        collect_guarded_raises(body_node, source, imports, &rebound, &mut guarded_raises);
     }
     // Both reuse the body's `calls` vector instead of rewalking the tree.
     let mut unittest_asserts: Vec<Node<'a>> = Vec::new();
@@ -1127,6 +1310,8 @@ fn tally_assertions<'a>(
         })
         .chain(checking_blocks)
         .filter(|site| body.is_none_or(|b| !is_in_nested_scope(*site, b)))
+        // Already vetted for scope and reachability by the collector.
+        .chain(guarded_raises)
         .collect();
     let helper_assertion_count = helper_sites.len() as u64;
 
@@ -1349,12 +1534,7 @@ fn try_guards_child(try_stmt: Node<'_>, child: Node<'_>) -> bool {
     if try_stmt.child_by_field_name("body").is_none_or(|b| b.id() != child.id()) {
         return false;
     }
-    let mut cursor = try_stmt.walk();
-    let has_except = try_stmt
-        .children(&mut cursor)
-        .any(|n| matches!(n.kind(), "except_clause" | "except_group_clause"));
-    // Bound rather than returned directly: the iterator borrows `cursor`.
-    has_except
+    !except_clauses(try_stmt).is_empty()
 }
 
 /// Names this test replaced with a test double, canonicalized through the
@@ -2420,6 +2600,104 @@ mod tests {
 
     fn parse_full(src: &str) -> ParsedFile {
         parse_python_file(src, &PathBuf::from("synthetic.py")).expect("parse")
+    }
+
+    /// `helper_assertion_count` of a one-test file whose body is `body`.
+    fn guarded_raise_count(prelude: &str, body: &str) -> u64 {
+        let indented = body.replace('\n', "\n    ");
+        let recs = parse(&format!("{prelude}\ndef test_it():\n    {indented}\n"));
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].assertion_count, 0, "a raise stays out of assertion_count");
+        recs[0].helper_assertion_count
+    }
+
+    #[test]
+    fn guarded_assertion_error_raises_are_helper_assertions() {
+        for body in [
+            "if f() != 1:\n    raise AssertionError('no')",
+            "if f() != 1:\n    raise AssertionError",
+            "if f() == 1:\n    pass\nelse:\n    raise AssertionError('no')",
+            "if f() != 1:\n    raise AssertionError('no') from None",
+            "for x in f():\n    raise AssertionError(x)",
+            "match f():\n    case 2:\n        raise AssertionError('no')",
+            "try:\n    f()\n    raise AssertionError('no')\nexcept ValueError as e:\n    pass",
+            "try:\n    f()\nexcept (ValueError, KeyError):\n    pass\nelse:\n    raise AssertionError",
+            "try:\n    if f() != 1:\n        raise AssertionError\nfinally:\n    g()",
+            "with open(p):\n    if f() != 1:\n        raise AssertionError",
+            "while f():\n    raise AssertionError('no')",
+            "if f() == 1:\n    pass\nelif f() == 2:\n    raise AssertionError('no')",
+            "for x in f():\n    break\nelse:\n    raise AssertionError('no')",
+            "try:\n    f()\nfinally:\n    if g():\n        raise AssertionError",
+            "try:\n    f()\nexcept KeyError:\n    if g():\n        raise AssertionError\nexcept Exception:\n    pass",
+            "try:\n    try:\n        f()\n        raise AssertionError\n    except KeyError:\n        pass\nfinally:\n    g()",
+        ] {
+            assert_eq!(guarded_raise_count("", body), 1, "{body}");
+        }
+        let builtins = "import builtins as b";
+        assert_eq!(guarded_raise_count(builtins, "if f():\n    raise b.AssertionError"), 1);
+    }
+
+    #[test]
+    fn raises_that_are_unconditional_or_cannot_escape_are_not_credited() {
+        for body in [
+            "raise AssertionError('always')",
+            "with open(p):\n    raise AssertionError('always')",
+            "try:\n    raise AssertionError('always')\nfinally:\n    g()",
+            "try:\n    f()\nexcept ValueError:\n    raise AssertionError('renamed')",
+            "try:\n    if f():\n        raise AssertionError\nexcept AssertionError as e:\n    pass",
+            "try:\n    if f():\n        raise AssertionError\nexcept (KeyError, Exception) as e:\n    pass",
+            "try:\n    if f():\n        raise AssertionError\nexcept BaseException:\n    pass",
+            "try:\n    if f():\n        raise AssertionError\nexcept:\n    pass",
+            "try:\n    if f():\n        raise AssertionError\nexcept errors():\n    pass",
+            "try:\n    try:\n        if f():\n            raise AssertionError\n    finally:\n        g()\nexcept Exception:\n    pass",
+            "with contextlib.suppress(AssertionError):\n    if f():\n        raise AssertionError",
+            "if f():\n    raise ValueError('no')",
+            "if f():\n    raise MyAssertionError('no')",
+            "if f():\n    raise",
+            "def inner():\n    if f():\n        raise AssertionError\nf()",
+            "AssertionError = KeyError\nif f():\n    raise AssertionError",
+            "try:\n    raise AssertionError('always')\nexcept ValueError:\n    pass",
+            "try:\n    # why\n    raise AssertionError('always')\nexcept ValueError:\n    pass",
+            "try:\n    if f():\n        raise AssertionError\nexcept* AssertionError:\n    pass",
+            "try:\n    if f():\n        raise AssertionError\nexcept:  # noqa\n    pass",
+            "try:\n    if f():\n        raise AssertionError\nexcept (KeyError,  # a\n        Exception):\n    pass",
+            "try:\n    try:\n        if f():\n            raise AssertionError\n    except Exception:\n        pass\nexcept KeyError:\n    pass",
+            "try:\n    try:\n        f()\n    except KeyError:\n        if g():\n            raise AssertionError\nexcept Exception:\n    pass",
+            "if f():\n    raise (AssertionError('x'))",
+        ] {
+            assert_eq!(guarded_raise_count("import contextlib", body), 0, "{body}");
+        }
+        let imported = "from myproj.errors import AssertionError";
+        assert_eq!(guarded_raise_count(imported, "if f():\n    raise AssertionError"), 0);
+        let redefined = "class AssertionError(Exception):\n    pass\n";
+        assert_eq!(guarded_raise_count(redefined, "if f():\n    raise AssertionError"), 0);
+    }
+
+    #[test]
+    fn guarded_raises_count_in_async_tests_and_method_helpers() {
+        let recs = parse(
+            "async def test_a():\n    if await f():\n        raise AssertionError\n\n\
+             class TestC:\n    def check(self, x):\n        if x != 1:\n            raise AssertionError(x)\n\n    \
+             def test_m(self):\n        self.check(f())\n",
+        );
+        assert_eq!(recs.len(), 2);
+        for r in &recs {
+            assert_eq!((r.assertion_count, r.helper_assertion_count), (0, 1), "{}", r.nodeid);
+        }
+    }
+
+    #[test]
+    fn a_raise_inside_a_raises_block_adds_no_helper_site() {
+        let recs = parse(
+            "import pytest\n\ndef test_it():\n    with pytest.raises(AssertionError):\n        if f():\n            raise AssertionError\n",
+        );
+        assert_eq!((recs[0].assertion_count, recs[0].helper_assertion_count), (1, 0));
+    }
+
+    #[test]
+    fn a_raise_in_an_except_clause_counts_once_something_guards_it() {
+        let body = "try:\n    f()\nexcept ValueError as e:\n    if e.args != (1,):\n        raise AssertionError(e)";
+        assert_eq!(guarded_raise_count("", body), 1);
     }
 
     /// A checked subprocess call is verification evidence: the child's

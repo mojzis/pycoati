@@ -113,7 +113,10 @@ Changing a weight changes these bounds; recompute them from the table.
 - `helper_assertion_count` counts verification delegated to a call:
   a call canonicalizing to `numpy.testing.assert_*` /
   `pandas.testing.assert_*` / `polars.testing.assert_*` / `pytest.fail`;
-  a `with pytest.warns(...)` / `with pytest.deprecated_call()` block; and a
+  a `with pytest.warns(...)` / `with pytest.deprecated_call()` block; a
+  `raise AssertionError` that is conditional (under an `if` / `match` /
+  loop, or after the call in a `try` that expects an error) and not caught
+  before it reaches pytest; and a
   call to a same-file helper (module-level function by bare name, or
   `self.<method>` on the test's class) whose body holds a non-mock
   effective assertion — one level deep, no imports, no `conftest.py`. The

@@ -240,12 +240,21 @@ analysis reads from here.
   `check_returncode()` in a test that patched any `subprocess` name at all,
   including one on a real `CompletedProcess`.
 - `helper_assertion_count` — verification this test delegates to a call
-  rather than writing as an assertion site. Three closed sources, one each:
+  or a guarded raise rather than writing as an assertion site. Four closed
+  sources, one each:
   - a call resolving through the file's imports to `numpy.testing.assert_*`,
     `pandas.testing.assert_*`, `polars.testing.assert_*` or `pytest.fail` —
     `np.testing.assert_allclose(...)` under `import numpy as np` counts;
   - a `with pytest.warns(...):` or `with pytest.deprecated_call():` block,
     one per block, like a raises block;
+  - a `raise AssertionError` / `raise AssertionError(...)` statement that runs
+    only under a condition — inside an `if`, `match` or loop, after the call
+    in a `try` that expects it to raise, or in that `try`'s `else`. Only the
+    built-in exception counts. An unconditional raise does not count, nor
+    does one whose error cannot reach pytest: inside a `try` whose `except`
+    catches `AssertionError`, `Exception` or `BaseException` (or is bare),
+    inside `with contextlib.suppress(...)`, or inside a
+    `with pytest.raises(...)` block;
   - a call to a **same-file helper** whose own body holds a non-mock
     assertion: a module-level function called by bare name (and not shadowed
     by one of the test's parameters), or `self.<method>(...)` for a method of
@@ -715,7 +724,8 @@ completed.returncode == 0`, which is a normal assertion and counts as one.
 **Not this pattern: verification through a helper.** A test with
 `assertion_count == 0` and `helper_assertion_count > 0` verifies through a call
 that raises on failure — a `pandas.testing.assert_frame_equal`, a
-`pytest.warns` block, or a same-file `check_*` helper that asserts. Do not
+`pytest.warns` block, a same-file `check_*` helper that asserts — or through
+an `if ...: raise AssertionError(...)` written out by hand. Do not
 report it as assertionless.
 
 **Verify by reading.** Three legitimate shapes still look identical here. A
