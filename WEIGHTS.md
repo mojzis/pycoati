@@ -64,7 +64,10 @@ Changing a weight changes these bounds; recompute them from the table.
 
 - `assertion_count` counts four kinds of assertion site, one each:
   `assert_statement` nodes, `with pytest.raises(...)` / `with raises(...)`
-  context-manager blocks, `self.assertXxx(...)` calls inside a test class,
+  context-manager blocks (on any item of the `with`, resolved through
+  import aliases; one per `with` statement; a bare `raises` counts unless
+  the file imports it from somewhere other than pytest), `self.assertXxx(...)` calls
+  inside a test class,
   and bare Mock-API assertion calls written as their own statement
   (`m.assert_called_once_with(1)`, any `assert_*` name in
   `MOCK_API_ATTRIBUTES`). All four raise at the line they sit on, which is

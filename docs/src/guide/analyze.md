@@ -138,8 +138,9 @@ analysis reads from here.
   An inherited test reports the base class's `def` line, so the copies on
   each subclass share one `line` (and one `fingerprint`).
 - `assertion_count` — effective assertion sites in this test body, one each:
-  `assert` statements, `with pytest.raises(...)` blocks, `self.assertXxx(...)`
-  calls inside a test class, and bare mock-API assertion calls written as a
+  `assert` statements, `with pytest.raises(...)` blocks (on any item of the
+  `with`, resolved through the file's imports; one per `with` statement),
+  `self.assertXxx(...)` calls inside a test class, and bare mock-API assertion calls written as a
   statement on their own (`m.assert_called_once_with(1)`). Every one of these
   fails the test at the line it sits on. Verification that happens elsewhere
   is counted separately — see `external_verification_count`.
