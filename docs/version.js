@@ -3,7 +3,7 @@
 // (run automatically in the docs deploy workflow) and on each `cargo release`.
 (function () {
   "use strict";
-  var VERSION = "0.2.18";
+  var VERSION = "0.2.19";
 
   function injectVersion() {
     var title = document.querySelector(".menu-title");
