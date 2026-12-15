@@ -90,9 +90,10 @@ pycoati . --format pretty
   view for humans. `summary` is a few lines per project, or per workspace
   member, small enough to paste into an agent's prompt: test count, runtime,
   coverage, `ran_pytest` and `ran_coverage`, the `top_suspicious` tests with
-  their scores, the `slowest_tests` entries of 1 second and over, and the
-  `accepted.stale` entries. It picks the work and carries no evidence; confirm
-  findings from the JSON. Default: `json`.
+  their scores, the `slowest_tests` entries of 1 second and over, the five
+  costliest `costly_functions` of 1 second and over, one line per
+  `--cost-marker`, and the `accepted.stale` entries. It picks the work and
+  carries no evidence; confirm findings from the JSON. Default: `json`.
 - `--tests-dir <PATH>` — override test discovery root. Default: every entry of
   `testpaths` in `<path>/pyproject.toml`, relative to `<path>` — a list, or a
   string split on whitespace as pytest does. Glob entries (`src/*/tests`) are
@@ -107,6 +108,14 @@ pycoati . --format pretty
   Use when pytest cannot run or when the suite is too slow to execute.
 - `--no-coverage` — skip only the coverage subprocess. Collection and durations
   still run.
+- `--cost-marker <NAME>` — report the share of the measured test time spent in
+  tests carrying this marker, in `suite.marker_shares` (`database: 62% of
+  runtime, 885 tests`). `NAME` is any `pytest -m` expression. Repeatable; each
+  one adds a `pytest -m <NAME> --collect-only` run. Ignored with
+  `--static-only`. A `-m` or `-k` in `--pytest-args` still narrows the
+  measured run, and the share counts only measured tests. There is no
+  per-fixture equivalent: pytest does not time fixtures separately from the
+  tests that request them.
 - `--top-suspicious <N>` — cap the `top_suspicious.test_functions` and
   `top_suspicious.files` lists. Default: `20`. `0` returns empty lists. This
   changes list length only — it is not a threshold and it does not change any

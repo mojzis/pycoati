@@ -1,0 +1,6 @@
+[project]
+name = "cost_view"
+version = "0.0.0"
+
+[tool.pytest.ini_options]
+markers = ["database: needs the (simulated) database"]

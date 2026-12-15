@@ -612,6 +612,7 @@ mod tests {
             suspicion_score: 0.0,
             fingerprint: Some(fingerprint("def test_a():\n    assert 1\n")),
             accepted_signals: Vec::new(),
+            static_case_count: Some(1),
         }
     }
 

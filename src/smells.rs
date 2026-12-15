@@ -173,6 +173,7 @@ mod tests {
             suspicion_score: 0.0,
             fingerprint: None,
             accepted_signals: Vec::new(),
+            static_case_count: Some(1),
         }
     }
 

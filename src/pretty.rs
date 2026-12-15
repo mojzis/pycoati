@@ -21,11 +21,22 @@
 //!   tests           <count or —>
 //!   runtime         <seconds or —>s
 //!   coverage        <pct or —>%
+//!   marker <name>   <pct>% of runtime, <n> tests    # one per --cost-marker
 //!
 //! Top suspicious tests
 //! --------------------
 //!   score  nodeid                                    asserts  mocks  stubs  smells
 //!    …
+//!
+//! Top costly functions (measured time over all cases)
+//! ---------------------------------------------------
+//!   total  cases  setup  call  nodeid
+//!    …                                     # `setup-dominated` marks a flagged row
+//!
+//! Without measured durations (`--static-only`, or pytest failed) the
+//! section ranks by `static_case_count` instead, headed
+//! `Top costly functions (static case count, not time)`, with `?` for a
+//! count that could not be read.
 //!
 //! In the per-test `asserts` column, `2+1x` means two syntactic assertions
 //! plus one external-verification call site (a checked child process — see
@@ -99,6 +110,8 @@ pub fn render(inv: &Inventory, top_n: usize) -> String {
     out.push('\n');
     render_top_tests(&mut out, inv, top_n);
     out.push('\n');
+    render_costly(&mut out, inv, top_n);
+    out.push('\n');
     render_accepted(&mut out, inv);
     render_top_files(&mut out, inv, top_n);
     out.push('\n');
@@ -144,6 +157,95 @@ fn render_suite(out: &mut String, inv: &Inventory) {
     let _ = writeln!(out, "  tests           {tests}");
     let _ = writeln!(out, "  runtime         {runtime}");
     let _ = writeln!(out, "  coverage        {coverage}");
+    for share in &inv.suite.marker_shares {
+        let label = format!("marker {}", share.marker);
+        let _ = writeln!(out, "  {label:<15} {}", marker_share_text(share));
+    }
+}
+
+/// `62.0% of runtime, 885 tests`, with `—` for what was not measured.
+pub fn marker_share_text(share: &crate::MarkerShare) -> String {
+    let pct =
+        share.runtime_share.map_or_else(|| "—%".to_string(), |s| format!("{:.1}%", s * 100.0));
+    let count = share.test_count.map_or_else(|| "—".to_string(), |n| n.to_string());
+    format!("{pct} of runtime, {count} tests")
+}
+
+/// Render "Top costly functions": measured time summed over each
+/// function's cases when durations ran, else the static case count.
+fn render_costly(out: &mut String, inv: &Inventory, top_n: usize) {
+    if inv.suite.costly_functions.is_empty() {
+        render_static_costly(out, inv, top_n);
+        return;
+    }
+    render_section_header(out, "Top costly functions (measured time over all cases)");
+    let rows: Vec<[String; 5]> = inv
+        .suite
+        .costly_functions
+        .iter()
+        .take(top_n)
+        .map(|f| {
+            let nodeid = if f.setup_dominated {
+                format!("{}  [setup-dominated]", f.nodeid)
+            } else {
+                f.nodeid.clone()
+            };
+            [
+                format!("{:.2}s", f.total_seconds),
+                f.case_count.to_string(),
+                format!("{:.0}%", f.setup_share * 100.0),
+                format!("{:.2}s", f.call_seconds),
+                nodeid,
+            ]
+        })
+        .collect();
+    write_right_aligned_table(out, ["total", "cases", "setup", "call", "nodeid"], &rows);
+}
+
+fn render_static_costly(out: &mut String, inv: &Inventory, top_n: usize) {
+    render_section_header(out, "Top costly functions (static case count, not time)");
+    let rows: Vec<[String; 2]> = crate::cost::by_static_case_count(&inv.test_functions)
+        .into_iter()
+        .take(top_n)
+        .map(|t| {
+            let cases = t.static_case_count.map_or_else(|| "?".to_string(), |n| n.to_string());
+            [cases, t.nodeid.clone()]
+        })
+        .collect();
+    if rows.is_empty() {
+        out.push_str("  (none)\n");
+        return;
+    }
+    write_right_aligned_table(out, ["cases", "nodeid"], &rows);
+}
+
+/// A table whose columns are right-aligned except the last, which is
+/// left as is (a nodeid).
+fn write_right_aligned_table<const N: usize>(
+    out: &mut String,
+    headers: [&str; N],
+    rows: &[[String; N]],
+) {
+    let mut widths = headers.map(|h| h.chars().count());
+    for row in rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.chars().count());
+        }
+    }
+    let mut line = |cells: [&str; N]| {
+        for (i, (cell, width)) in cells.iter().zip(widths).enumerate() {
+            if i + 1 == N {
+                let _ = write!(out, "  {cell}");
+            } else {
+                let _ = write!(out, "  {cell:>width$}");
+            }
+        }
+        out.push('\n');
+    };
+    line(headers);
+    for row in rows {
+        line(row.each_ref().map(String::as_str));
+    }
 }
 
 /// One row in the "Top suspicious tests" table — pre-rendered string cells
@@ -473,6 +575,8 @@ mod tests {
                 runtime_seconds: None,
                 line_coverage_pct: None,
                 slowest_tests: Vec::new(),
+                costly_functions: Vec::new(),
+                marker_shares: Vec::new(),
             },
             files: Vec::new(),
             test_functions: Vec::new(),
@@ -503,6 +607,7 @@ mod tests {
             suspicion_score: score,
             fingerprint: None,
             accepted_signals: Vec::new(),
+            static_case_count: Some(1),
         }
     }
 
@@ -624,6 +729,89 @@ mod tests {
         {
             assert!(out.contains(header), "missing section header '{header}' in:\n{out}");
         }
+    }
+
+    #[test]
+    fn costly_section_ranks_measured_functions_and_marks_setup_dominated() {
+        let mut inv = empty_inv();
+        inv.suite.costly_functions = vec![
+            crate::CostlyFunction {
+                nodeid: "tests/x.py::test_grid".to_string(),
+                case_count: 64,
+                total_seconds: 19.84,
+                setup_seconds: 19.2,
+                call_seconds: 0.64,
+                teardown_seconds: 0.0,
+                setup_share: 0.968,
+                setup_dominated: true,
+            },
+            crate::CostlyFunction {
+                nodeid: "tests/x.py::test_slow".to_string(),
+                case_count: 1,
+                total_seconds: 3.0,
+                setup_seconds: 0.0,
+                call_seconds: 3.0,
+                teardown_seconds: 0.0,
+                setup_share: 0.0,
+                setup_dominated: false,
+            },
+        ];
+        let out = render(&inv, 20);
+        let section = "Top costly functions (measured time over all cases)\n\
+                       ---------------------------------------------------\n\
+                       \x20  total  cases  setup   call  nodeid\n\
+                       \x20 19.84s     64    97%  0.64s  tests/x.py::test_grid  [setup-dominated]\n\
+                       \x20  3.00s      1     0%  3.00s  tests/x.py::test_slow\n";
+        assert!(out.contains(section), "got:\n{out}");
+        // Sits right after the suspicious tests.
+        let suspicious = out.find("Top suspicious tests").expect("suspicious section");
+        let costly = out.find("Top costly functions").expect("costly section");
+        let files = out.find("Top suspicious files").expect("files section");
+        assert!(suspicious < costly && costly < files);
+    }
+
+    #[test]
+    fn static_costly_section_ranks_by_case_count_and_says_so() {
+        let mut inv = empty_inv();
+        let mut grid = make_test("tests/x.py::test_grid", 0.0, 1, 0);
+        grid.static_case_count = Some(64);
+        let mut small = make_test("tests/x.py::test_small", 0.0, 1, 0);
+        small.static_case_count = Some(3);
+        let mut unknown = make_test("tests/x.py::test_unknown", 0.0, 1, 0);
+        unknown.static_case_count = None;
+        let plain = make_test("tests/x.py::test_plain", 0.0, 1, 0);
+        inv.test_functions = vec![unknown, small, plain, grid];
+        let out = render(&inv, 20);
+        let section = "Top costly functions (static case count, not time)\n\
+                       --------------------------------------------------\n\
+                       \x20 cases  nodeid\n\
+                       \x20    64  tests/x.py::test_grid\n\
+                       \x20     3  tests/x.py::test_small\n\
+                       \x20     ?  tests/x.py::test_unknown\n";
+        assert!(out.contains(section), "got:\n{out}");
+        assert!(!out.contains("test_plain"), "a single-case function is not a grid");
+    }
+
+    #[test]
+    fn marker_shares_render_in_the_suite_block() {
+        let mut inv = empty_inv();
+        inv.suite.marker_shares = vec![
+            crate::MarkerShare {
+                marker: "database".to_string(),
+                test_count: Some(885),
+                seconds: Some(220.0),
+                runtime_share: Some(0.6234),
+            },
+            crate::MarkerShare {
+                marker: "slow".to_string(),
+                test_count: None,
+                seconds: None,
+                runtime_share: None,
+            },
+        ];
+        let out = render(&inv, 20);
+        assert!(out.contains("  marker database 62.3% of runtime, 885 tests\n"), "got:\n{out}");
+        assert!(out.contains("  marker slow     —% of runtime, — tests\n"), "got:\n{out}");
     }
 
     #[test]

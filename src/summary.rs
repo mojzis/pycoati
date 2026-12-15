@@ -16,6 +16,9 @@
 //!   0.40  tests/test_a.py::test_two
 //! slowest tests, 1.00s and over (1):          # omitted when empty
 //!   3.21s  tests/test_a.py::test_slow
+//! costliest functions, 1.00s and over (1):    # omitted when empty
+//!   19.84s  64 cases  setup 97%  tests/test_a.py::test_grid  setup-dominated
+//! marker database: 62.0% of runtime, 885 tests  # one per --cost-marker
 //! stale accept entries (1):                    # omitted when empty
 //!   tests/test_a.py::test_old — zero_asserts [unknown_test]
 //! ```
@@ -27,7 +30,11 @@ use std::fmt::Write as _;
 
 use crate::{Inventory, WorkspaceInventory};
 
-/// A test this slow or slower is listed under "slowest tests".
+/// At most this many functions are listed under "costliest functions".
+const COSTLY_FUNCTIONS_SHOWN: usize = 5;
+
+/// A test (or, summed over its cases, a test function) this slow or slower
+/// is listed under "slowest tests" (or "costliest functions").
 ///
 /// `suite.slowest_tests` is the 20 longest durations whatever they are, so on
 /// a fast suite it is 20 tests of a few milliseconds. The floor keeps those
@@ -81,6 +88,37 @@ fn render_body(out: &mut String, inv: &Inventory) {
         }
     }
 
+    let costly: Vec<_> = inv
+        .suite
+        .costly_functions
+        .iter()
+        .filter(|f| f.total_seconds >= SLOW_TEST_SECONDS)
+        .take(COSTLY_FUNCTIONS_SHOWN)
+        .collect();
+    if !costly.is_empty() {
+        let _ = writeln!(
+            out,
+            "costliest functions, {SLOW_TEST_SECONDS:.2}s and over ({}):",
+            costly.len()
+        );
+        for f in costly {
+            let flag = if f.setup_dominated { "  setup-dominated" } else { "" };
+            let noun = if f.case_count == 1 { "case" } else { "cases" };
+            let _ = writeln!(
+                out,
+                "  {:.2}s  {} {noun}  setup {:.0}%  {}{flag}",
+                f.total_seconds,
+                f.case_count,
+                f.setup_share * 100.0,
+                f.nodeid
+            );
+        }
+    }
+    for share in &inv.suite.marker_shares {
+        let _ =
+            writeln!(out, "marker {}: {}", share.marker, crate::pretty::marker_share_text(share));
+    }
+
     let stale = &inv.accepted.stale;
     if !stale.is_empty() {
         let _ = writeln!(out, "stale accept entries ({}):", stale.len());
@@ -94,8 +132,8 @@ fn render_body(out: &mut String, inv: &Inventory) {
 mod tests {
     use super::*;
     use crate::{
-        Accepted, Project, SlowTest, StaleAcceptance, Suite, SutCalls, TestRecord, ToolInfo,
-        TopSuspicious,
+        Accepted, CostlyFunction, MarkerShare, Project, SlowTest, StaleAcceptance, Suite, SutCalls,
+        TestRecord, ToolInfo, TopSuspicious,
     };
     use std::path::PathBuf;
 
@@ -108,6 +146,8 @@ mod tests {
                 runtime_seconds: None,
                 line_coverage_pct: None,
                 slowest_tests: Vec::new(),
+                costly_functions: Vec::new(),
+                marker_shares: Vec::new(),
             },
             files: Vec::new(),
             test_functions: Vec::new(),
@@ -138,11 +178,31 @@ mod tests {
             suspicion_score: score,
             fingerprint: None,
             accepted_signals: Vec::new(),
+            static_case_count: Some(1),
         }
     }
 
     fn slow(nodeid: &str, seconds: f64) -> SlowTest {
-        SlowTest { nodeid: nodeid.to_string(), seconds }
+        SlowTest {
+            nodeid: nodeid.to_string(),
+            seconds,
+            setup_seconds: 0.0,
+            call_seconds: seconds,
+            teardown_seconds: 0.0,
+        }
+    }
+
+    fn costly(nodeid: &str, cases: u64, total: f64, share: f64, flagged: bool) -> CostlyFunction {
+        CostlyFunction {
+            nodeid: nodeid.to_string(),
+            case_count: cases,
+            total_seconds: total,
+            setup_seconds: total * share,
+            call_seconds: total * (1.0 - share),
+            teardown_seconds: 0.0,
+            setup_share: share,
+            setup_dominated: flagged,
+        }
     }
 
     #[test]
@@ -163,6 +223,17 @@ mod tests {
             runtime_seconds: Some(3.417),
             line_coverage_pct: Some(87.5),
             slowest_tests: vec![slow("tests/x.py::test_slow", 3.214)],
+            costly_functions: vec![
+                costly("tests/x.py::test_grid", 64, 19.84, 0.97, true),
+                costly("tests/x.py::test_slow", 1, 3.214, 0.0, false),
+                costly("tests/x.py::test_quick", 1, 0.5, 0.0, false),
+            ],
+            marker_shares: vec![MarkerShare {
+                marker: "database".to_string(),
+                test_count: Some(885),
+                seconds: Some(2.1),
+                runtime_share: Some(0.62),
+            }],
         };
         inv.tool = ToolInfo::with_runtime(true, true);
         inv.test_functions = vec![
@@ -188,6 +259,10 @@ mod tests {
              \x20 0.40  tests/x.py::test_two\n\
              slowest tests, 1.00s and over (1):\n\
              \x20 3.21s  tests/x.py::test_slow\n\
+             costliest functions, 1.00s and over (2):\n\
+             \x20 19.84s  64 cases  setup 97%  tests/x.py::test_grid  setup-dominated\n\
+             \x20 3.21s  1 case  setup 0%  tests/x.py::test_slow\n\
+             marker database: 62.0% of runtime, 885 tests\n\
              stale accept entries (1):\n\
              \x20 tests/x.py::test_old — zero_asserts [unknown_test]\n"
         );

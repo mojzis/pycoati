@@ -81,17 +81,25 @@ fn inventory_suite_fields_are_null_in_static_only_mode() {
     let inv = pycoati::run_static(&path).expect("run_static on empty.py");
     let v = serde_json::to_value(&inv).expect("serialize inventory");
 
-    let suite_keys: BTreeSet<String> =
-        ["test_count", "runtime_seconds", "line_coverage_pct", "slowest_tests"]
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
+    let suite_keys: BTreeSet<String> = [
+        "test_count",
+        "runtime_seconds",
+        "line_coverage_pct",
+        "slowest_tests",
+        "costly_functions",
+        "marker_shares",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect();
     assert_eq!(keys(&v["suite"]), suite_keys);
 
     assert_eq!(v["suite"]["test_count"], Value::Null);
     assert_eq!(v["suite"]["runtime_seconds"], Value::Null);
     assert_eq!(v["suite"]["line_coverage_pct"], Value::Null);
     assert_eq!(v["suite"]["slowest_tests"], Value::Array(vec![]));
+    assert_eq!(v["suite"]["costly_functions"], Value::Array(vec![]));
+    assert_eq!(v["suite"]["marker_shares"], Value::Array(vec![]));
 }
 
 #[test]
