@@ -49,6 +49,7 @@ fn populated_inventory() -> Inventory {
                 call_seconds: 0.4,
                 teardown_seconds: 0.1,
                 setup_share: 0.75,
+                fixture_share: 0.8,
                 setup_dominated: false,
             }],
             marker_shares: vec![MarkerShare {
@@ -57,6 +58,8 @@ fn populated_inventory() -> Inventory {
                 seconds: Some(2.0),
                 runtime_share: Some(1.0),
             }],
+            measured_seconds: Some(2.0),
+            fixture_seconds: Some(1.6),
         },
         files: vec![FileRecord {
             path: PathBuf::from("tests/test_x.py"),
@@ -245,12 +248,14 @@ fn the_walk_actually_reaches_nested_structs() {
         "included_in_shortlist",
         "setup_dominated",
         "runtime_share",
+        "fixture_share",
+        "measured_seconds",
     ] {
         assert!(emitted.contains(nested), "key walk never reached nested field `{nested}`");
     }
     assert_eq!(
         emitted.len(),
-        65,
+        68,
         "single-project schema field count changed. If you added or removed an \
          inventory field, update this count AND the field's bullet in \
          docs/src/guide/analyze.md."

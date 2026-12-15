@@ -16,12 +16,17 @@
 //!   0.40  tests/test_a.py::test_two
 //! slowest tests, 1.00s and over (1):          # omitted when empty
 //!   3.21s  tests/test_a.py::test_slow
-//! costliest functions, 1.00s and over (1):    # omitted when empty
-//!   19.84s  64 cases  setup 97%  tests/test_a.py::test_grid  setup-dominated
-//! marker database: 62.0% of runtime, 885 tests  # one per --cost-marker
+//! costliest parametrized functions (1):       # 1.00s and over, or setup-dominated
+//!   19.84s  64 cases  fixture 97%  tests/test_a.py::test_grid  setup-dominated
+//! costly functions: top 3 = 80.1% of measured test time; fixture setup+teardown 64.0% of it
+//! marker database: 62.0% of measured test time, 885 tests  # one per --cost-marker
 //! stale accept entries (1):                    # omitted when empty
 //!   tests/test_a.py::test_old — zero_asserts [unknown_test]
 //! ```
+//!
+//! The two cost lines are omitted when empty. Without measured durations
+//! they are replaced by `largest parametrize grids, static count (N):` and
+//! `grid size unknown: N functions`.
 //!
 //! A workspace gets a `pycoati summary — <root> (N members)` title, then one
 //! such block per member under a `## <member>` line.
@@ -88,35 +93,9 @@ fn render_body(out: &mut String, inv: &Inventory) {
         }
     }
 
-    let costly: Vec<_> = inv
-        .suite
-        .costly_functions
-        .iter()
-        .filter(|f| f.total_seconds >= SLOW_TEST_SECONDS)
-        .take(COSTLY_FUNCTIONS_SHOWN)
-        .collect();
-    if !costly.is_empty() {
-        let _ = writeln!(
-            out,
-            "costliest functions, {SLOW_TEST_SECONDS:.2}s and over ({}):",
-            costly.len()
-        );
-        for f in costly {
-            let flag = if f.setup_dominated { "  setup-dominated" } else { "" };
-            let noun = if f.case_count == 1 { "case" } else { "cases" };
-            let _ = writeln!(
-                out,
-                "  {:.2}s  {} {noun}  setup {:.0}%  {}{flag}",
-                f.total_seconds,
-                f.case_count,
-                f.setup_share * 100.0,
-                f.nodeid
-            );
-        }
-    }
+    render_costly(out, inv);
     for share in &inv.suite.marker_shares {
-        let _ =
-            writeln!(out, "marker {}: {}", share.marker, crate::pretty::marker_share_text(share));
+        let _ = writeln!(out, "marker {}: {}", share.marker, crate::cost::marker_share_text(share));
     }
 
     let stale = &inv.accepted.stale;
@@ -125,6 +104,61 @@ fn render_body(out: &mut String, inv: &Inventory) {
         for entry in stale {
             let _ = writeln!(out, "  {} — {} [{}]", entry.test, entry.signal, entry.status);
         }
+    }
+}
+
+/// The cost lines. Measured: parametrized functions of 1 s and over, and
+/// setup-dominated ones whatever their total — a single-case function is
+/// already under "slowest tests" — then what share of the measured time
+/// the costly list explains. Not measured: the largest static grids.
+fn render_costly(out: &mut String, inv: &Inventory) {
+    if inv.suite.costly_functions.is_empty() {
+        render_static_grids(out, inv);
+        return;
+    }
+    let costly: Vec<_> = inv
+        .suite
+        .costly_functions
+        .iter()
+        .filter(|f| (f.case_count > 1 && f.total_seconds >= SLOW_TEST_SECONDS) || f.setup_dominated)
+        .take(COSTLY_FUNCTIONS_SHOWN)
+        .collect();
+    if !costly.is_empty() {
+        let _ = writeln!(out, "costliest parametrized functions ({}):", costly.len());
+        for f in costly {
+            let flag = if f.setup_dominated { "  setup-dominated" } else { "" };
+            let _ = writeln!(
+                out,
+                "  {:.2}s  {} cases  fixture {:.0}%  {}{flag}",
+                f.total_seconds,
+                f.case_count,
+                f.fixture_share * 100.0,
+                f.nodeid
+            );
+        }
+    }
+    let (shown, _) = crate::cost::shown_costly(&inv.suite.costly_functions);
+    if let Some(text) = crate::cost::coverage_text(&shown, &inv.suite) {
+        let _ = writeln!(out, "costly functions: {text}");
+    }
+}
+
+/// The largest grids by static case count, and how many could not be
+/// counted.
+fn render_static_grids(out: &mut String, inv: &Inventory) {
+    let grids = crate::cost::static_grids(&inv.test_functions);
+    if !grids.counted.is_empty() {
+        let _ = writeln!(
+            out,
+            "largest parametrize grids, static count ({}):",
+            grids.counted.len().min(COSTLY_FUNCTIONS_SHOWN)
+        );
+        for (n, t) in grids.counted.iter().take(COSTLY_FUNCTIONS_SHOWN) {
+            let _ = writeln!(out, "  {n} cases  {}", t.nodeid);
+        }
+    }
+    if !grids.unknown.is_empty() {
+        let _ = writeln!(out, "grid size unknown: {} functions", grids.unknown.len());
     }
 }
 
@@ -148,6 +182,8 @@ mod tests {
                 slowest_tests: Vec::new(),
                 costly_functions: Vec::new(),
                 marker_shares: Vec::new(),
+                measured_seconds: None,
+                fixture_seconds: None,
             },
             files: Vec::new(),
             test_functions: Vec::new(),
@@ -201,6 +237,7 @@ mod tests {
             call_seconds: total * (1.0 - share),
             teardown_seconds: 0.0,
             setup_share: share,
+            fixture_share: share,
             setup_dominated: flagged,
         }
     }
@@ -234,6 +271,8 @@ mod tests {
                 seconds: Some(2.1),
                 runtime_share: Some(0.62),
             }],
+            measured_seconds: Some(30.0),
+            fixture_seconds: Some(20.0),
         };
         inv.tool = ToolInfo::with_runtime(true, true);
         inv.test_functions = vec![
@@ -259,12 +298,49 @@ mod tests {
              \x20 0.40  tests/x.py::test_two\n\
              slowest tests, 1.00s and over (1):\n\
              \x20 3.21s  tests/x.py::test_slow\n\
-             costliest functions, 1.00s and over (2):\n\
-             \x20 19.84s  64 cases  setup 97%  tests/x.py::test_grid  setup-dominated\n\
-             \x20 3.21s  1 case  setup 0%  tests/x.py::test_slow\n\
-             marker database: 62.0% of runtime, 885 tests\n\
+             costliest parametrized functions (1):\n\
+             \x20 19.84s  64 cases  fixture 97%  tests/x.py::test_grid  setup-dominated\n\
+             costly functions: top 3 = 78.5% of measured test time; fixture setup+teardown 66.7% of it\n\
+             marker database: 62.0% of measured test time, 885 tests\n\
              stale accept entries (1):\n\
              \x20 tests/x.py::test_old — zero_asserts [unknown_test]\n"
+        );
+    }
+
+    #[test]
+    fn single_case_functions_are_not_repeated_under_costly() {
+        let mut inv = inventory("/work/demo", "demo");
+        inv.suite.costly_functions = vec![
+            costly("tests/x.py::test_slow", 1, 5.0, 0.0, false),
+            costly("tests/x.py::test_small_grid", 3, 0.4, 0.95, true),
+            costly("tests/x.py::test_cheap_grid", 3, 0.4, 0.0, false),
+        ];
+        let out = render(&inv);
+        assert!(
+            out.contains(
+                "costliest parametrized functions (1):\n  0.40s  3 cases  fixture 95%  tests/x.py::test_small_grid  setup-dominated\n"
+            ),
+            "got: {out}"
+        );
+        assert!(!out.contains("test_slow"), "a single case is under slowest tests: {out}");
+        assert!(!out.contains("test_cheap_grid"), "under the floor and not flagged: {out}");
+    }
+
+    #[test]
+    fn a_static_scan_lists_the_largest_grids() {
+        let mut inv = inventory("/work/demo", "demo");
+        let mut grid = test_record("tests/x.py::test_grid", 0.0);
+        grid.static_case_count = Some(64);
+        let mut unknown = test_record("tests/x.py::test_unknown", 0.0);
+        unknown.static_case_count = None;
+        inv.test_functions = vec![test_record("tests/x.py::test_plain", 0.0), unknown, grid];
+        let out = render(&inv);
+        assert!(
+            out.ends_with(
+                "largest parametrize grids, static count (1):\n  64 cases  tests/x.py::test_grid\n\
+                 grid size unknown: 1 functions\n"
+            ),
+            "got: {out}"
         );
     }
 

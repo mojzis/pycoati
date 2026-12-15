@@ -124,6 +124,11 @@ pub struct ParsedFile {
     pub fixture_count: u64,
     /// Per-file import map for Phase 2 sut-call resolution.
     pub import_map: ImportMap,
+    /// The fixtures this file defines, for the case count of tests here and,
+    /// when it is a `conftest.py`, below it.
+    pub fixtures: parametrize::Fixtures,
+    /// The fixtures each test requests by name, by nodeid.
+    pub requested_fixtures: BTreeMap<String, Vec<String>>,
 }
 
 /// Build a tree-sitter parser pre-configured with the Python grammar.
@@ -156,6 +161,14 @@ pub fn parse_python_file(source: &str, file_path: &Path) -> Result<ParsedFile> {
     collect_module_tests(root, bytes, file_path, &import_map, &mut parsed);
     parsed.fixture_count = count_fixture_decorators(root, bytes);
     parsed.import_map = import_map;
+    parsed.fixtures = parametrize::fixture_defs(root, bytes);
+    // The file's own fixtures; callers that know the `conftest.py` files
+    // above it run the same pass again with those added.
+    parametrize::forget_counts_reaching_params(
+        &mut parsed.test_functions,
+        &parsed.requested_fixtures,
+        &parsed.fixtures,
+    );
     Ok(parsed)
 }
 
@@ -1160,6 +1173,10 @@ fn try_collect_test_function(
     if let Some(name) = node_name(func, file.source) {
         if name.starts_with(class.test_prefix) {
             let record = build_record(func, decorated, name, file, class);
+            out.requested_fixtures.insert(
+                record.nodeid.clone(),
+                parametrize::requested_fixtures(func, decorated, file.source),
+            );
             out.mock_construction_count =
                 out.mock_construction_count.saturating_add(record.mock_construction_count);
             out.patch_decorator_count =

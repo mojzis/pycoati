@@ -46,6 +46,11 @@ fn assert_static_counts(inv: &Value) {
         Value::Null,
         "a non-literal grid must not guess a count"
     );
+    assert_eq!(
+        test_record(inv, "tests/nested/test_flavours.py::test_flavoured")["static_case_count"],
+        Value::Null,
+        "a conftest fixture with params= multiplies the cases"
+    );
 }
 
 /// The measured view: the grid ranks first on summed time, with its case
@@ -64,6 +69,14 @@ fn assert_measured_cost(inv: &Value) {
         .map(|k| top[*k].as_f64().expect("stage seconds"))
         .sum::<f64>();
     assert!((total - parts).abs() < 1e-9, "total is the sum of its stages");
+
+    let flavoured = costly
+        .iter()
+        .find(|f| f["nodeid"] == "tests/nested/test_flavours.py::test_flavoured")
+        .expect("the params fixture test is measured");
+    assert_eq!(flavoured["case_count"], 2);
+    let fixture_share = top["fixture_share"].as_f64().expect("fixture_share");
+    assert!(fixture_share >= setup_share);
 
     let slow = costly
         .iter()
@@ -111,7 +124,14 @@ fn static_pretty_view_ranks_by_case_count() {
     let out = String::from_utf8(assert.get_output().stdout.clone()).expect("utf-8");
     assert!(out.contains("Top costly functions (static case count, not time)"), "got:\n{out}");
     assert!(out.contains(&format!("     64  {GRID}\n")), "got:\n{out}");
-    assert!(out.contains("      ?  tests/test_grid.py::test_non_literal_grid\n"), "got:\n{out}");
+    assert!(
+        out.contains(
+            "  grid size unknown (2): cases not countable from the source\n\
+             \x20   tests/nested/test_flavours.py::test_flavoured\n\
+             \x20   tests/test_grid.py::test_non_literal_grid\n"
+        ),
+        "got:\n{out}"
+    );
 }
 
 #[test]

@@ -238,6 +238,177 @@ pub fn pytestmark_factor(body: Node<'_>, source: &[u8], scope: Scope<'_>) -> Opt
     factor
 }
 
+/// What the case count needs to know about one `@pytest.fixture`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FixtureDef {
+    /// `params=` is given: every test requesting it runs once per param.
+    pub params: bool,
+    /// `autouse=True`: every test in its scope requests it.
+    pub autouse: bool,
+    /// The fixtures it requests itself, by parameter name.
+    pub requests: Vec<String>,
+}
+
+/// Fixtures by name, as one scope sees them.
+pub type Fixtures = BTreeMap<String, FixtureDef>;
+
+/// Every `@pytest.fixture` / `@fixture` function in a file, module level or
+/// in a class body, by the name tests request it under (`name=` when
+/// given). Later definitions win, as in Python.
+pub fn fixture_defs(root: Node<'_>, source: &[u8]) -> Fixtures {
+    let mut out = Fixtures::new();
+    collect_fixture_defs(root, source, &mut out);
+    out
+}
+
+/// Walk definitions and class bodies in source order, so the last
+/// definition of a name is inserted last.
+fn collect_fixture_defs(node: Node<'_>, source: &[u8], out: &mut Fixtures) {
+    if node.kind() == "decorated_definition" {
+        if let Some((name, def)) = fixture_def(node, source) {
+            out.insert(name, def);
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if matches!(child.kind(), "decorated_definition" | "class_definition" | "block") {
+            collect_fixture_defs(child, source, out);
+        }
+    }
+}
+
+/// One `decorated_definition` read as a fixture, when it is one.
+fn fixture_def(decorated: Node<'_>, source: &[u8]) -> Option<(String, FixtureDef)> {
+    let func = decorated
+        .child_by_field_name("definition")
+        .filter(|d| d.kind() == "function_definition")?;
+    let mut cursor = decorated.walk();
+    let decorator =
+        decorated.children(&mut cursor).filter(|c| c.kind() == "decorator").find_map(|d| {
+            let expr = d.named_child(0)?;
+            let callee =
+                if expr.kind() == "call" { expr.child_by_field_name("function")? } else { expr };
+            let chain = attribute_chain_text(callee, source)?;
+            (chain == "fixture" || chain.ends_with(".fixture")).then_some(expr)
+        })?;
+    let mut name = func.child_by_field_name("name")?.utf8_text(source).ok()?.to_string();
+    let mut def = FixtureDef { requests: parameter_names(func, source), ..FixtureDef::default() };
+    if let Some(args) = decorator.child_by_field_name("arguments") {
+        for arg in named_elements(args).into_iter().filter(|a| a.kind() == "keyword_argument") {
+            let key = arg.child_by_field_name("name").and_then(|n| n.utf8_text(source).ok());
+            let value = arg.child_by_field_name("value");
+            match key {
+                Some("params") => def.params = true,
+                Some("autouse") => {
+                    def.autouse = value.and_then(|v| v.utf8_text(source).ok()) != Some("False");
+                }
+                Some("name") => {
+                    if let Some(text) = value.and_then(|v| v.utf8_text(source).ok()) {
+                        name = text.trim_matches(|c| c == '"' || c == '\'').to_string();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Some((name, def))
+}
+
+/// The parameter names of a function, `self` and `cls` left out: the
+/// fixtures a test or fixture requests.
+fn parameter_names(func: Node<'_>, source: &[u8]) -> Vec<String> {
+    let Some(params) = func.child_by_field_name("parameters") else {
+        return Vec::new();
+    };
+    named_elements(params)
+        .into_iter()
+        .filter_map(|p| match p.kind() {
+            "identifier" => Some(p),
+            "typed_parameter" => p.named_child(0).filter(|n| n.kind() == "identifier"),
+            "default_parameter" | "typed_default_parameter" => p.child_by_field_name("name"),
+            _ => None,
+        })
+        .filter_map(|n| n.utf8_text(source).ok())
+        .filter(|n| *n != "self" && *n != "cls")
+        .map(str::to_string)
+        .collect()
+}
+
+/// The fixtures a test function requests by name: its parameters, and the
+/// string arguments of a `@pytest.mark.usefixtures(...)` on it.
+pub fn requested_fixtures(
+    func: Node<'_>,
+    decorated: Option<Node<'_>>,
+    source: &[u8],
+) -> Vec<String> {
+    let mut names = parameter_names(func, source);
+    let Some(decorated) = decorated else {
+        return names;
+    };
+    let mut cursor = decorated.walk();
+    for expr in decorated
+        .children(&mut cursor)
+        .filter(|c| c.kind() == "decorator")
+        .filter_map(|d| d.named_child(0))
+    {
+        let is_usefixtures = expr.kind() == "call"
+            && expr
+                .child_by_field_name("function")
+                .and_then(|f| attribute_chain_text(f, source))
+                .is_some_and(|c| c == "usefixtures" || c.ends_with(".usefixtures"));
+        let Some(args) = expr.child_by_field_name("arguments").filter(|_| is_usefixtures) else {
+            continue;
+        };
+        for arg in named_elements(args).into_iter().filter(|a| a.kind() == "string") {
+            if let Ok(text) = arg.utf8_text(source) {
+                names.push(text.trim_matches(|c| c == '"' || c == '\'').to_string());
+            }
+        }
+    }
+    names
+}
+
+/// Whether a test requesting `requested` reaches a fixture with `params=`,
+/// directly, through the fixtures those request, or through an autouse
+/// fixture in scope. Names `fixtures` does not define (pytest's built-ins,
+/// plugin fixtures, parametrize arguments) are taken to have no params.
+pub fn reaches_fixture_params(requested: &[String], fixtures: &Fixtures) -> bool {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut stack: Vec<&str> = requested.iter().map(String::as_str).collect();
+    stack.extend(fixtures.iter().filter(|(_, d)| d.autouse).map(|(n, _)| n.as_str()));
+    while let Some(name) = stack.pop() {
+        if !seen.insert(name) {
+            continue;
+        }
+        let Some(def) = fixtures.get(name) else {
+            continue;
+        };
+        if def.params {
+            return true;
+        }
+        // A fixture requesting its own name reaches the outer definition,
+        // which this flat map does not hold; stopping there is safe.
+        stack.extend(def.requests.iter().map(String::as_str).filter(|r| *r != name));
+    }
+    false
+}
+
+/// Set `static_case_count` to `None` on every test in `tests` that reaches
+/// a fixture with `params=` through `fixtures`: its count multiplies by a
+/// number of params this module does not read.
+pub fn forget_counts_reaching_params(
+    tests: &mut [crate::TestRecord],
+    requested: &BTreeMap<String, Vec<String>>,
+    fixtures: &Fixtures,
+) {
+    for t in tests.iter_mut().filter(|t| t.static_case_count.is_some()) {
+        let names = requested.get(&t.nodeid).map_or(&[][..], Vec::as_slice);
+        if reaches_fixture_params(names, fixtures) {
+            t.static_case_count = None;
+        }
+    }
+}
+
 /// The factor one mark expression contributes: its case count when it is a
 /// `parametrize` call, 1 when it is any other mark (or any expression that
 /// does not name `parametrize`), `None` when it is a `parametrize` whose
@@ -617,6 +788,79 @@ def test_parenthesised(a):
         assert_eq!(count(src, "test_splat_args"), None);
         assert_eq!(count(src, "test_bare"), None);
         assert_eq!(count(src, "test_parenthesised"), Some(3));
+    }
+
+    #[test]
+    fn a_fixture_with_params_makes_the_count_unknown() {
+        let src = r#"
+import pytest
+
+@pytest.fixture(params=["slepice", "kosticka"])
+def example_spec(request):
+    return request.param
+
+@pytest.fixture
+def built(example_spec):
+    return example_spec
+
+@pytest.fixture(name="renamed", params=[1, 2])
+def _renamed_impl(request):
+    return request.param
+
+@pytest.fixture
+def plain(tmp_path):
+    return tmp_path
+
+def test_direct(example_spec):
+    assert example_spec
+
+def test_through_another_fixture(built):
+    assert built
+
+def test_by_fixture_name(renamed):
+    assert renamed
+
+@pytest.mark.usefixtures("example_spec")
+def test_usefixtures():
+    pass
+
+@pytest.mark.parametrize("a", [1, 2])
+def test_plain_fixture(plain, a):
+    assert a
+
+class TestQt:
+    @pytest.fixture(params=["qt6", "qt5"])
+    def page(self, request):
+        return request.param
+
+    def test_page(self, page):
+        assert page
+"#;
+        for name in [
+            "test_direct",
+            "test_through_another_fixture",
+            "test_by_fixture_name",
+            "test_usefixtures",
+            "test_page",
+        ] {
+            assert_eq!(count(src, name), None, "{name} reaches a params fixture");
+        }
+        assert_eq!(count(src, "test_plain_fixture"), Some(2));
+    }
+
+    #[test]
+    fn an_autouse_fixture_with_params_reaches_every_test() {
+        let src = "
+import pytest
+
+@pytest.fixture(autouse=True, params=[1, 2])
+def everywhere(request):
+    return request.param
+
+def test_a():
+    pass
+";
+        assert_eq!(count(src, "test_a"), None);
     }
 
     #[test]

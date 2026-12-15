@@ -21,7 +21,7 @@
 //!   tests           <count or —>
 //!   runtime         <seconds or —>s
 //!   coverage        <pct or —>%
-//!   marker <name>   <pct>% of runtime, <n> tests    # one per --cost-marker
+//!   marker <name>: <pct>% of measured test time, <n> tests   # one per --cost-marker
 //!
 //! Top suspicious tests
 //! --------------------
@@ -30,13 +30,15 @@
 //!
 //! Top costly functions (measured time over all cases)
 //! ---------------------------------------------------
-//!   total  cases  setup  call  nodeid
+//!   total  cases  setup  call  teardown  fixture  nodeid
 //!    …                                     # `setup-dominated` marks a flagged row
+//!   (<n> more not shown, under 0.05s each)  # omitted when none
+//!   top <n> = <pct>% of measured test time; fixture setup+teardown <pct>% of it
 //!
 //! Without measured durations (`--static-only`, or pytest failed) the
 //! section ranks by `static_case_count` instead, headed
-//! `Top costly functions (static case count, not time)`, with `?` for a
-//! count that could not be read.
+//! `Top costly functions (static case count, not time)`, followed by a
+//! `grid size unknown (<n>)` list of the counts that could not be read.
 //!
 //! In the per-test `asserts` column, `2+1x` means two syntactic assertions
 //! plus one external-verification call site (a checked child process — see
@@ -158,65 +160,93 @@ fn render_suite(out: &mut String, inv: &Inventory) {
     let _ = writeln!(out, "  runtime         {runtime}");
     let _ = writeln!(out, "  coverage        {coverage}");
     for share in &inv.suite.marker_shares {
-        let label = format!("marker {}", share.marker);
-        let _ = writeln!(out, "  {label:<15} {}", marker_share_text(share));
+        let _ =
+            writeln!(out, "  marker {}: {}", share.marker, crate::cost::marker_share_text(share));
     }
-}
-
-/// `62.0% of runtime, 885 tests`, with `—` for what was not measured.
-pub fn marker_share_text(share: &crate::MarkerShare) -> String {
-    let pct =
-        share.runtime_share.map_or_else(|| "—%".to_string(), |s| format!("{:.1}%", s * 100.0));
-    let count = share.test_count.map_or_else(|| "—".to_string(), |n| n.to_string());
-    format!("{pct} of runtime, {count} tests")
 }
 
 /// Render "Top costly functions": measured time summed over each
 /// function's cases when durations ran, else the static case count.
+///
+/// Rows under [`crate::cost::COSTLY_ROW_MIN_SECONDS`] are left out and
+/// counted in a closing line: at pytest's 10 ms resolution their order is
+/// rounding. Every stage is in seconds, so a row adds up:
+/// `total = setup + call + teardown`.
 fn render_costly(out: &mut String, inv: &Inventory, top_n: usize) {
     if inv.suite.costly_functions.is_empty() {
         render_static_costly(out, inv, top_n);
         return;
     }
     render_section_header(out, "Top costly functions (measured time over all cases)");
-    let rows: Vec<[String; 5]> = inv
-        .suite
-        .costly_functions
-        .iter()
-        .take(top_n)
-        .map(|f| {
-            let nodeid = if f.setup_dominated {
-                format!("{}  [setup-dominated]", f.nodeid)
-            } else {
-                f.nodeid.clone()
-            };
-            [
-                format!("{:.2}s", f.total_seconds),
-                f.case_count.to_string(),
-                format!("{:.0}%", f.setup_share * 100.0),
-                format!("{:.2}s", f.call_seconds),
-                nodeid,
-            ]
-        })
-        .collect();
-    write_right_aligned_table(out, ["total", "cases", "setup", "call", "nodeid"], &rows);
+    let (mut shown, mut hidden) = crate::cost::shown_costly(&inv.suite.costly_functions);
+    hidden += shown.len().saturating_sub(top_n);
+    shown.truncate(top_n);
+    if shown.is_empty() {
+        out.push_str("  (none)\n");
+    } else {
+        let rows: Vec<[String; 7]> = shown
+            .iter()
+            .map(|f| {
+                let nodeid = if f.setup_dominated {
+                    format!("{}  [setup-dominated]", f.nodeid)
+                } else {
+                    f.nodeid.clone()
+                };
+                [
+                    format!("{:.2}s", f.total_seconds),
+                    f.case_count.to_string(),
+                    format!("{:.2}s", f.setup_seconds),
+                    format!("{:.2}s", f.call_seconds),
+                    format!("{:.2}s", f.teardown_seconds),
+                    format!("{:.0}%", f.fixture_share * 100.0),
+                    nodeid,
+                ]
+            })
+            .collect();
+        write_right_aligned_table(
+            out,
+            ["total", "cases", "setup", "call", "teardown", "fixture", "nodeid"],
+            &rows,
+        );
+    }
+    if hidden > 0 {
+        let _ = writeln!(
+            out,
+            "  ({hidden} more not shown, under {:.2}s each)",
+            crate::cost::COSTLY_ROW_MIN_SECONDS
+        );
+    }
+    if let Some(text) = crate::cost::coverage_text(&shown, &inv.suite) {
+        let _ = writeln!(out, "  {text}");
+    }
 }
 
 fn render_static_costly(out: &mut String, inv: &Inventory, top_n: usize) {
     render_section_header(out, "Top costly functions (static case count, not time)");
-    let rows: Vec<[String; 2]> = crate::cost::by_static_case_count(&inv.test_functions)
-        .into_iter()
-        .take(top_n)
-        .map(|t| {
-            let cases = t.static_case_count.map_or_else(|| "?".to_string(), |n| n.to_string());
-            [cases, t.nodeid.clone()]
-        })
-        .collect();
-    if rows.is_empty() {
+    let grids = crate::cost::static_grids(&inv.test_functions);
+    if grids.counted.is_empty() && grids.unknown.is_empty() {
         out.push_str("  (none)\n");
         return;
     }
-    write_right_aligned_table(out, ["cases", "nodeid"], &rows);
+    if !grids.counted.is_empty() {
+        let rows: Vec<[String; 2]> = grids
+            .counted
+            .iter()
+            .take(top_n)
+            .map(|(n, t)| [n.to_string(), t.nodeid.clone()])
+            .collect();
+        write_right_aligned_table(out, ["cases", "nodeid"], &rows);
+    }
+    if !grids.unknown.is_empty() {
+        let _ = writeln!(
+            out,
+            "  grid size unknown ({}): cases not countable from the source",
+            grids.unknown.len()
+        );
+        for t in grids.unknown.iter().take(top_n) {
+            let _ = writeln!(out, "    {}", t.nodeid);
+        }
+    }
 }
 
 /// A table whose columns are right-aligned except the last, which is
@@ -577,6 +607,8 @@ mod tests {
                 slowest_tests: Vec::new(),
                 costly_functions: Vec::new(),
                 marker_shares: Vec::new(),
+                measured_seconds: None,
+                fixture_seconds: None,
             },
             files: Vec::new(),
             test_functions: Vec::new(),
@@ -731,37 +763,52 @@ mod tests {
         }
     }
 
+    fn costly(
+        nodeid: &str,
+        cases: u64,
+        setup: f64,
+        call: f64,
+        teardown: f64,
+    ) -> crate::CostlyFunction {
+        let total = setup + call + teardown;
+        crate::CostlyFunction {
+            nodeid: nodeid.to_string(),
+            case_count: cases,
+            total_seconds: total,
+            setup_seconds: setup,
+            call_seconds: call,
+            teardown_seconds: teardown,
+            setup_share: setup / total,
+            fixture_share: (setup + teardown) / total,
+            setup_dominated: false,
+        }
+    }
+
     #[test]
     fn costly_section_ranks_measured_functions_and_marks_setup_dominated() {
         let mut inv = empty_inv();
+        let mut grid = costly("tests/x.py::test_grid", 64, 19.2, 0.64, 0.0);
+        grid.setup_dominated = true;
         inv.suite.costly_functions = vec![
-            crate::CostlyFunction {
-                nodeid: "tests/x.py::test_grid".to_string(),
-                case_count: 64,
-                total_seconds: 19.84,
-                setup_seconds: 19.2,
-                call_seconds: 0.64,
-                teardown_seconds: 0.0,
-                setup_share: 0.968,
-                setup_dominated: true,
-            },
-            crate::CostlyFunction {
-                nodeid: "tests/x.py::test_slow".to_string(),
-                case_count: 1,
-                total_seconds: 3.0,
-                setup_seconds: 0.0,
-                call_seconds: 3.0,
-                teardown_seconds: 0.0,
-                setup_share: 0.0,
-                setup_dominated: false,
-            },
+            grid,
+            costly("tests/x.py::test_slow", 1, 0.0, 3.0, 0.0),
+            costly("tests/x.py::test_teardown", 6, 0.3, 0.32, 1.32),
+            costly("tests/x.py::test_tick", 1, 0.01, 0.0, 0.0),
+            costly("tests/x.py::test_tock", 1, 0.0, 0.01, 0.0),
         ];
+        inv.suite.measured_seconds = Some(40.0);
+        inv.suite.fixture_seconds = Some(22.0);
         let out = render(&inv, 20);
+        // Every stage in seconds, so a row adds up; ticks at pytest's
+        // resolution are counted, not ranked.
         let section = "Top costly functions (measured time over all cases)\n\
                        ---------------------------------------------------\n\
-                       \x20  total  cases  setup   call  nodeid\n\
-                       \x20 19.84s     64    97%  0.64s  tests/x.py::test_grid  [setup-dominated]\n\
-                       \x20  3.00s      1     0%  3.00s  tests/x.py::test_slow\n";
+                       \x20  total  cases   setup   call  teardown  fixture  nodeid\n\
+                       \x20 19.84s     64  19.20s  0.64s     0.00s      97%  tests/x.py::test_grid  [setup-dominated]\n\
+                       \x20  3.00s      1   0.00s  3.00s     0.00s       0%  tests/x.py::test_slow\n\
+                       \x20  1.94s      6   0.30s  0.32s     1.32s      84%  tests/x.py::test_teardown\n\
+                       \x20 (2 more not shown, under 0.05s each)\n\
+                       \x20 top 3 = 62.0% of measured test time; fixture setup+teardown 55.0% of it\n";
         assert!(out.contains(section), "got:\n{out}");
         // Sits right after the suspicious tests.
         let suspicious = out.find("Top suspicious tests").expect("suspicious section");
@@ -771,7 +818,7 @@ mod tests {
     }
 
     #[test]
-    fn static_costly_section_ranks_by_case_count_and_says_so() {
+    fn static_costly_section_lists_unknown_grids_apart() {
         let mut inv = empty_inv();
         let mut grid = make_test("tests/x.py::test_grid", 0.0, 1, 0);
         grid.static_case_count = Some(64);
@@ -787,7 +834,8 @@ mod tests {
                        \x20 cases  nodeid\n\
                        \x20    64  tests/x.py::test_grid\n\
                        \x20     3  tests/x.py::test_small\n\
-                       \x20     ?  tests/x.py::test_unknown\n";
+                       \x20 grid size unknown (1): cases not countable from the source\n\
+                       \x20   tests/x.py::test_unknown\n";
         assert!(out.contains(section), "got:\n{out}");
         assert!(!out.contains("test_plain"), "a single-case function is not a grid");
     }
@@ -795,23 +843,30 @@ mod tests {
     #[test]
     fn marker_shares_render_in_the_suite_block() {
         let mut inv = empty_inv();
+        let share = |marker: &str, count, runtime| crate::MarkerShare {
+            marker: marker.to_string(),
+            test_count: count,
+            seconds: None,
+            runtime_share: runtime,
+        };
         inv.suite.marker_shares = vec![
-            crate::MarkerShare {
-                marker: "database".to_string(),
-                test_count: Some(885),
-                seconds: Some(220.0),
-                runtime_share: Some(0.6234),
-            },
-            crate::MarkerShare {
-                marker: "slow".to_string(),
-                test_count: None,
-                seconds: None,
-                runtime_share: None,
-            },
+            share("database", Some(885), Some(0.6234)),
+            share("a_rather_long_marker_name", Some(0), Some(0.0)),
+            share("slow", None, None),
         ];
         let out = render(&inv, 20);
-        assert!(out.contains("  marker database 62.3% of runtime, 885 tests\n"), "got:\n{out}");
-        assert!(out.contains("  marker slow     —% of runtime, — tests\n"), "got:\n{out}");
+        assert!(
+            out.contains("  marker database: 62.3% of measured test time, 885 tests\n"),
+            "got:\n{out}"
+        );
+        assert!(
+            out.contains("  marker a_rather_long_marker_name: no tests carry this marker\n"),
+            "got:\n{out}"
+        );
+        assert!(
+            out.contains("  marker slow: not measured (the pytest -m collection failed)\n"),
+            "got:\n{out}"
+        );
     }
 
     #[test]

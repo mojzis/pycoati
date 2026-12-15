@@ -5,33 +5,53 @@
 //! parametrized function whose single cases look cheap but are many, and in
 //! fixture setup that dwarfs the call. This module sums pytest's per-item
 //! durations (setup, call and teardown) over each function's cases, flags
-//! functions whose time is nearly all setup, and works out the share of the
-//! measured time that carries a given marker.
+//! grids whose time is nearly all fixture work (setup plus teardown), and
+//! works out the share of the measured time that carries a given marker.
 //!
 //! pytest reports no per-fixture timing, so there is no per-fixture total:
-//! a fixture's cost shows only as the `setup` time of the tests requesting
-//! it.
+//! a fixture's cost shows only as the `setup` and `teardown` time of the
+//! tests requesting it. pytest also prints durations to the hundredth of a
+//! second, so anything under [`DURATION_RESOLUTION_SECONDS`] is noise.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{CostlyFunction, MarkerShare, SlowTest, TestRecord};
+use std::fmt::Write as _;
+
+use crate::{CostlyFunction, MarkerShare, SlowTest, Suite, TestRecord};
 
 /// Cap on `suite.costly_functions`, matching `slowest_tests`.
 pub const COSTLY_FUNCTIONS_CAP: usize = 20;
 
-/// A function is setup-dominated when at least this share of its summed
-/// time is spent in setup …
+/// pytest's `--durations` report prints seconds with two decimals.
+pub const DURATION_RESOLUTION_SECONDS: f64 = 0.01;
+
+/// The text views leave out costly functions whose total is under this:
+/// five ticks of [`DURATION_RESOLUTION_SECONDS`], below which the ranking
+/// is mostly rounding. The JSON keeps them.
+pub const COSTLY_ROW_MIN_SECONDS: f64 = 0.05;
+
+/// A function is setup-dominated when it has at least this many cases …
+///
+/// A cheap fact repeated through a costly fixture is a grid. A single test
+/// with a slow setup is usually warm-up or a module- or session-scoped
+/// fixture landing on the first test that requests it, and which test that
+/// is changes between runs.
+pub const SETUP_DOMINATED_MIN_CASES: u64 = 2;
+
+/// … at least this share of its summed time is fixture work, setup plus
+/// teardown (`fixture_share`) …
 pub const SETUP_DOMINATED_SHARE: f64 = 0.8;
 
 /// … its mean call per case is under this many seconds (the test body
 /// itself checks something cheap) …
 pub const SETUP_DOMINATED_MAX_MEAN_CALL_SECONDS: f64 = 0.05;
 
-/// … and its setup adds up to at least this many seconds.
+/// … and its setup plus teardown adds up to at least this many seconds.
 ///
-/// Without the floor, every test requesting a millisecond fixture such as `tmp_path`
-/// would qualify: its share is high, but there is nothing worth saving.
-pub const SETUP_DOMINATED_MIN_SETUP_SECONDS: f64 = 0.1;
+/// Without the floor, every grid requesting a millisecond fixture such as
+/// `tmp_path` would qualify: its share is high, but there is nothing worth
+/// saving.
+pub const SETUP_DOMINATED_MIN_FIXTURE_SECONDS: f64 = 0.1;
 
 /// The test function a pytest item belongs to: its nodeid with a trailing
 /// `[...]` case id removed. The bracket is searched for after the first
@@ -49,17 +69,30 @@ pub fn function_nodeid(nodeid: &str) -> &str {
     }
 }
 
-/// Whether a function's time is setup it pays for a cheap check: the
-/// signature of a pure fact tested through a costly fixture. See the three
-/// `SETUP_DOMINATED_*` constants.
+/// Whether a function's time is fixture work it pays, case after case, for
+/// a cheap check: the signature of a pure fact tested through a costly
+/// fixture. See the four `SETUP_DOMINATED_*` constants.
 pub fn is_setup_dominated(f: &CostlyFunction) -> bool {
-    if f.case_count == 0 {
+    if f.case_count < SETUP_DOMINATED_MIN_CASES {
         return false;
     }
     let mean_call = f.call_seconds / f.case_count as f64;
-    f.setup_share >= SETUP_DOMINATED_SHARE
+    f.fixture_share >= SETUP_DOMINATED_SHARE
         && mean_call < SETUP_DOMINATED_MAX_MEAN_CALL_SECONDS
-        && f.setup_seconds >= SETUP_DOMINATED_MIN_SETUP_SECONDS
+        && f.setup_seconds + f.teardown_seconds >= SETUP_DOMINATED_MIN_FIXTURE_SECONDS
+}
+
+/// Summed time of every measured item, and the part of it spent in setup
+/// and teardown: `(measured_seconds, fixture_seconds)`. `None` when nothing
+/// was measured.
+pub fn suite_totals(cases: &[SlowTest]) -> Option<(f64, f64)> {
+    if cases.is_empty() {
+        return None;
+    }
+    // `fold` from `0.0`, not `sum`: see `marker_share`.
+    let measured = cases.iter().fold(0.0, |acc, c| acc + c.seconds);
+    let fixture = cases.iter().fold(0.0, |acc, c| acc + c.setup_seconds + c.teardown_seconds);
+    Some((measured, fixture))
 }
 
 /// Sum the measured items per test function, rank by total time
@@ -76,6 +109,7 @@ pub fn costly_functions(cases: &[SlowTest], cap: usize) -> Vec<CostlyFunction> {
             call_seconds: 0.0,
             teardown_seconds: 0.0,
             setup_share: 0.0,
+            fixture_share: 0.0,
             setup_dominated: false,
         });
         f.case_count += 1;
@@ -87,8 +121,10 @@ pub fn costly_functions(cases: &[SlowTest], cap: usize) -> Vec<CostlyFunction> {
     let mut ranked: Vec<CostlyFunction> = by_function
         .into_values()
         .map(|mut f| {
-            f.setup_share =
-                if f.total_seconds > 0.0 { f.setup_seconds / f.total_seconds } else { 0.0 };
+            let share =
+                |part: f64| if f.total_seconds > 0.0 { part / f.total_seconds } else { 0.0 };
+            f.setup_share = share(f.setup_seconds);
+            f.fixture_share = share(f.setup_seconds + f.teardown_seconds);
             f.setup_dominated = is_setup_dominated(&f);
             f
         })
@@ -141,21 +177,64 @@ pub fn marker_share(
     }
 }
 
-/// Test functions ranked by their static case count, for a run that
-/// measured nothing.
+/// The costly functions a text view lists: those at or over
+/// [`COSTLY_ROW_MIN_SECONDS`], and how many fell under it.
+pub fn shown_costly(functions: &[CostlyFunction]) -> (Vec<&CostlyFunction>, usize) {
+    let (shown, hidden): (Vec<&CostlyFunction>, Vec<&CostlyFunction>) =
+        functions.iter().partition(|f| f.total_seconds >= COSTLY_ROW_MIN_SECONDS);
+    (shown, hidden.len())
+}
+
+/// How much of the measured time the listed functions explain, and how
+/// much of it is fixture work at all.
 ///
-/// Counts above 1 descending, then the functions whose count could not be
-/// read. Ties by nodeid. A count is a number of cases, not time.
-pub fn by_static_case_count(tests: &[TestRecord]) -> Vec<&TestRecord> {
-    let mut grids: Vec<&TestRecord> =
-        tests.iter().filter(|t| t.static_case_count.is_none_or(|n| n > 1)).collect();
-    // `None` sorts first under `Option`'s order; reverse it so unknown
-    // counts land after every known one.
-    grids.sort_by(|a, b| {
-        let rank = |t: &TestRecord| t.static_case_count.map_or(0, |n| n.saturating_add(1));
-        rank(b).cmp(&rank(a)).then_with(|| a.nodeid.cmp(&b.nodeid))
-    });
-    grids
+/// `top 3 = 28.0% of measured test time; fixture setup+teardown 15.0% of
+/// it`. `None` when nothing was measured.
+pub fn coverage_text(shown: &[&CostlyFunction], suite: &Suite) -> Option<String> {
+    let measured = suite.measured_seconds.filter(|m| *m > 0.0)?;
+    let listed = shown.iter().fold(0.0, |acc, f| acc + f.total_seconds);
+    let mut text =
+        format!("top {} = {:.1}% of measured test time", shown.len(), listed / measured * 100.0);
+    if let Some(fixture) = suite.fixture_seconds {
+        let _ = write!(text, "; fixture setup+teardown {:.1}% of it", fixture / measured * 100.0);
+    }
+    Some(text)
+}
+
+/// One marker's share in words: `62.0% of measured test time, 885 tests`,
+/// or what kept it from being one.
+pub fn marker_share_text(share: &MarkerShare) -> String {
+    match (share.test_count, share.runtime_share) {
+        (None, _) => "not measured (the pytest -m collection failed)".to_string(),
+        (Some(0), _) => "no tests carry this marker".to_string(),
+        (Some(n), Some(s)) => format!("{:.1}% of measured test time, {n} tests", s * 100.0),
+        (Some(n), None) => format!("{n} tests, time not measured"),
+    }
+}
+
+/// The parametrized test functions of a run that measured nothing, by
+/// their static case count.
+pub struct StaticGrids<'a> {
+    /// Counts above 1, descending, ties by nodeid. A count is a number of
+    /// cases, not time.
+    pub counted: Vec<(u64, &'a TestRecord)>,
+    /// Functions whose count could not be read, by nodeid. Their grids are
+    /// often the largest (built by a comprehension or a call), so they are
+    /// kept apart rather than ranked below the smallest known one.
+    pub unknown: Vec<&'a TestRecord>,
+}
+
+/// Split `tests` into counted grids and grids of unknown size.
+pub fn static_grids(tests: &[TestRecord]) -> StaticGrids<'_> {
+    let mut counted: Vec<(u64, &TestRecord)> = tests
+        .iter()
+        .filter_map(|t| t.static_case_count.filter(|n| *n > 1).map(|n| (n, t)))
+        .collect();
+    counted.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.nodeid.cmp(&b.1.nodeid)));
+    let mut unknown: Vec<&TestRecord> =
+        tests.iter().filter(|t| t.static_case_count.is_none()).collect();
+    unknown.sort_by(|a, b| a.nodeid.cmp(&b.nodeid));
+    StaticGrids { counted, unknown }
 }
 
 #[cfg(test)]
@@ -208,38 +287,93 @@ mod tests {
         assert_eq!(ranked[0].nodeid, "tests/a.py::t4");
     }
 
-    fn function(cases: u64, setup: f64, call: f64) -> CostlyFunction {
-        let total = setup + call;
+    fn function(cases: u64, setup: f64, call: f64, teardown: f64) -> CostlyFunction {
+        let total = setup + call + teardown;
         CostlyFunction {
             nodeid: "tests/a.py::t".to_string(),
             case_count: cases,
             total_seconds: total,
             setup_seconds: setup,
             call_seconds: call,
-            teardown_seconds: 0.0,
+            teardown_seconds: teardown,
             setup_share: setup / total,
+            fixture_share: (setup + teardown) / total,
             setup_dominated: false,
         }
     }
 
     #[test]
     fn setup_dominated_thresholds_are_pinned() {
+        assert_eq!(SETUP_DOMINATED_MIN_CASES, 2);
         assert!((SETUP_DOMINATED_SHARE - 0.8).abs() < f64::EPSILON);
         assert!((SETUP_DOMINATED_MAX_MEAN_CALL_SECONDS - 0.05).abs() < f64::EPSILON);
-        assert!((SETUP_DOMINATED_MIN_SETUP_SECONDS - 0.1).abs() < f64::EPSILON);
+        assert!((SETUP_DOMINATED_MIN_FIXTURE_SECONDS - 0.1).abs() < f64::EPSILON);
+        assert!((COSTLY_ROW_MIN_SECONDS - 0.05).abs() < f64::EPSILON);
     }
 
     #[test]
     fn setup_dominated_needs_share_cheap_call_and_the_floor() {
         // At the share boundary: 0.8 qualifies.
-        assert!(is_setup_dominated(&function(10, 0.8, 0.2 - 1e-12)));
+        assert!(is_setup_dominated(&function(10, 0.8, 0.2 - 1e-12, 0.0)));
         // Share just under.
-        assert!(!is_setup_dominated(&function(10, 0.79, 0.21)));
+        assert!(!is_setup_dominated(&function(10, 0.79, 0.21, 0.0)));
         // Mean call per case at the bound does not qualify; under does.
-        assert!(!is_setup_dominated(&function(1, 1.0, 0.05)));
-        assert!(is_setup_dominated(&function(2, 1.0, 0.09)));
+        assert!(!is_setup_dominated(&function(2, 1.0, 0.1, 0.0)));
+        assert!(is_setup_dominated(&function(2, 1.0, 0.09, 0.0)));
         // A cheap fixture is not worth flagging.
-        assert!(!is_setup_dominated(&function(10, 0.09, 0.001)));
+        assert!(!is_setup_dominated(&function(10, 0.09, 0.001, 0.0)));
+    }
+
+    #[test]
+    fn a_single_case_is_never_setup_dominated() {
+        // The false flags of the run-6 lab: one test, ~0.12 s of setup
+        // (warm-up, or a session fixture landing on it), a trivial call.
+        assert!(!is_setup_dominated(&function(1, 0.12, 0.001, 0.0)));
+        assert!(!is_setup_dominated(&function(1, 5.0, 0.001, 0.0)));
+    }
+
+    #[test]
+    fn teardown_counts_toward_the_fixture_share() {
+        // 68% teardown, as introspect's loopback-host grid: setup alone is
+        // far under the share, setup plus teardown is over it.
+        let f = function(6, 0.3, 0.02, 1.32);
+        assert!(f.setup_share < SETUP_DOMINATED_SHARE);
+        assert!(is_setup_dominated(&f));
+        let cases: Vec<SlowTest> =
+            (0..6).map(|i| case(&format!("tests/a.py::t[{i}]"), 0.05, 0.003, 0.22)).collect();
+        let ranked = costly_functions(&cases, COSTLY_FUNCTIONS_CAP);
+        assert!((ranked[0].fixture_share - 0.27 / 0.273).abs() < 1e-9);
+        assert!(ranked[0].setup_dominated);
+    }
+
+    #[test]
+    fn suite_totals_split_fixture_work_from_the_rest() {
+        let cases =
+            vec![case("tests/a.py::a", 1.0, 2.0, 0.5), case("tests/a.py::b", 0.0, 0.5, 0.0)];
+        let (measured, fixture) = suite_totals(&cases).expect("measured");
+        assert!((measured - 4.0).abs() < 1e-9);
+        assert!((fixture - 1.5).abs() < 1e-9);
+        assert_eq!(suite_totals(&[]), None);
+    }
+
+    #[test]
+    fn marker_share_text_says_what_was_measured() {
+        let share = |count, runtime| MarkerShare {
+            marker: "db".to_string(),
+            test_count: count,
+            seconds: None,
+            runtime_share: runtime,
+        };
+        assert_eq!(
+            marker_share_text(&share(Some(885), Some(0.62))),
+            "62.0% of measured test time, 885 tests"
+        );
+        assert_eq!(marker_share_text(&share(Some(0), Some(0.0))), "no tests carry this marker");
+        assert_eq!(
+            marker_share_text(&share(None, None)),
+            "not measured (the pytest -m collection failed)"
+        );
+        assert_eq!(marker_share_text(&share(Some(3), None)), "3 tests, time not measured");
     }
 
     #[test]

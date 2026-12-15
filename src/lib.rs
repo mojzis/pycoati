@@ -149,6 +149,12 @@ pub struct Suite {
     pub costly_functions: Vec<CostlyFunction>,
     /// One entry per `--cost-marker`, in the order given.
     pub marker_shares: Vec<MarkerShare>,
+    /// Summed time of every measured item (setup + call + teardown). Less
+    /// than `runtime_seconds`, which also holds collection and session
+    /// overhead; the denominator of every share.
+    pub measured_seconds: Option<f64>,
+    /// The part of `measured_seconds` spent in fixture setup and teardown.
+    pub fixture_seconds: Option<f64>,
 }
 
 /// One collected test item (a single parametrized case) and its measured
@@ -179,8 +185,10 @@ pub struct CostlyFunction {
     /// `setup_seconds / total_seconds`, in `0`–`1`; `0` when no time was
     /// measured.
     pub setup_share: f64,
-    /// Setup takes the time while the call does almost nothing — see
-    /// [`cost::is_setup_dominated`].
+    /// `(setup_seconds + teardown_seconds) / total_seconds`, in `0`–`1`.
+    pub fixture_share: f64,
+    /// A grid whose fixture setup and teardown take the time while the call
+    /// does almost nothing — see [`cost::is_setup_dominated`].
     pub setup_dominated: bool,
 }
 
@@ -470,6 +478,8 @@ fn empty_inventory(project: Project) -> Inventory {
             slowest_tests: Vec::new(),
             costly_functions: Vec::new(),
             marker_shares: Vec::new(),
+            measured_seconds: None,
+            fixture_seconds: None,
         },
         files: Vec::new(),
         test_functions: Vec::new(),
@@ -809,6 +819,9 @@ fn invoke_pytest_for_inventory(
     inv.suite.runtime_seconds = durations.runtime_seconds;
     inv.suite.costly_functions =
         cost::costly_functions(&durations.cases, cost::COSTLY_FUNCTIONS_CAP);
+    let totals = cost::suite_totals(&durations.cases);
+    inv.suite.measured_seconds = totals.map(|(measured, _)| measured);
+    inv.suite.fixture_seconds = totals.map(|(_, fixture)| fixture);
     inv.suite.marker_shares = cost_markers
         .iter()
         .map(|marker| {
@@ -1266,8 +1279,9 @@ fn run_static_dir_with_options(
     let mut imports_per_file: std::collections::BTreeMap<PathBuf, sut_calls::ImportMap> =
         std::collections::BTreeMap::new();
 
+    let mut conftests = ConftestCache::default();
     for file_path in &files {
-        match parse_single_file(file_path, &inv.project.path) {
+        match parse_single_file(file_path, &inv.project.path, &mut conftests) {
             Ok((file_record, tfs, import_map)) => {
                 imports_per_file.insert(file_record.path.clone(), import_map);
                 inv.files.push(file_record);
@@ -1383,12 +1397,24 @@ fn apply_smells(file: &mut FileRecord, tests: &mut [TestRecord]) {
 fn parse_single_file(
     file_path: &Path,
     project_root: &Path,
+    conftests: &mut ConftestCache,
 ) -> Result<(FileRecord, Vec<TestRecord>, sut_calls::ImportMap)> {
     let source = std::fs::read_to_string(file_path)
         .with_context(|| format!("failed to read {}", file_path.display()))?;
     let rel = relativize(file_path, project_root);
-    let parsed = parser::parse_python_file(&source, &rel)
+    let mut parsed = parser::parse_python_file(&source, &rel)
         .with_context(|| format!("failed to parse {}", file_path.display()))?;
+
+    // The parser already forgot the counts of tests reaching a `params=`
+    // fixture of their own file; do it again with the `conftest.py` files
+    // above it in scope, the file's own fixtures overriding theirs.
+    let mut fixtures = conftests.fixtures_above(file_path, project_root);
+    fixtures.extend(std::mem::take(&mut parsed.fixtures));
+    parametrize::forget_counts_reaching_params(
+        &mut parsed.test_functions,
+        &parsed.requested_fixtures,
+        &fixtures,
+    );
 
     // The parser builds nodeids using the path it was handed (here `rel`),
     // so no rewriting is needed.
@@ -1410,6 +1436,36 @@ fn parse_single_file(
     record.fixture_count = parsed.fixture_count;
 
     Ok((record, test_functions, parsed.import_map))
+}
+
+/// Fixtures of every `conftest.py` read so far, by directory. A directory
+/// without one (or with one that fails to parse) maps to no fixtures.
+#[derive(Default)]
+struct ConftestCache {
+    by_dir: std::collections::BTreeMap<PathBuf, parametrize::Fixtures>,
+}
+
+impl ConftestCache {
+    /// The fixtures the `conftest.py` files from `project_root` down to
+    /// `file`'s directory define, nearer ones overriding farther ones, as
+    /// pytest resolves them.
+    fn fixtures_above(&mut self, file: &Path, project_root: &Path) -> parametrize::Fixtures {
+        let dirs: Vec<&Path> =
+            file.ancestors().skip(1).take_while(|d| d.starts_with(project_root)).collect();
+        let mut merged = parametrize::Fixtures::new();
+        for dir in dirs.into_iter().rev() {
+            let fixtures = self.by_dir.entry(dir.to_path_buf()).or_insert_with(|| {
+                let path = dir.join("conftest.py");
+                std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|src| parser::parse_python_file(&src, &path).ok())
+                    .map(|parsed| parsed.fixtures)
+                    .unwrap_or_default()
+            });
+            merged.extend(fixtures.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        merged
+    }
 }
 
 /// Make `path` relative to `base` for output. Falls back to `path` unchanged

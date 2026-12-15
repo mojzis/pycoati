@@ -88,6 +88,8 @@ fn inventory_suite_fields_are_null_in_static_only_mode() {
         "slowest_tests",
         "costly_functions",
         "marker_shares",
+        "measured_seconds",
+        "fixture_seconds",
     ]
     .iter()
     .map(|s| (*s).to_string())
@@ -100,6 +102,8 @@ fn inventory_suite_fields_are_null_in_static_only_mode() {
     assert_eq!(v["suite"]["slowest_tests"], Value::Array(vec![]));
     assert_eq!(v["suite"]["costly_functions"], Value::Array(vec![]));
     assert_eq!(v["suite"]["marker_shares"], Value::Array(vec![]));
+    assert_eq!(v["suite"]["measured_seconds"], Value::Null);
+    assert_eq!(v["suite"]["fixture_seconds"], Value::Null);
 }
 
 #[test]
