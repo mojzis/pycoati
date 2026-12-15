@@ -25,9 +25,11 @@ use serde::Serialize;
 
 pub mod accept;
 pub(crate) mod assertion_helpers;
+pub mod cost;
 pub mod coverage;
 pub mod guide;
 pub mod mock_api;
+pub(crate) mod parametrize;
 pub(crate) mod parser;
 pub mod plan;
 pub(crate) mod pretty;
@@ -141,12 +143,70 @@ pub struct Suite {
     pub runtime_seconds: Option<f64>,
     pub line_coverage_pct: Option<f64>,
     pub slowest_tests: Vec<SlowTest>,
+    /// Test functions ranked by measured time summed over their
+    /// parametrized cases — see [`CostlyFunction`]. The first
+    /// [`cost::COSTLY_FUNCTIONS_CAP`], plus any fixture-dominated one past
+    /// them.
+    pub costly_functions: Vec<CostlyFunction>,
+    /// One entry per `--cost-marker`, in the order given.
+    pub marker_shares: Vec<MarkerShare>,
+    /// Summed time of every measured item (setup + call + teardown). Less
+    /// than `runtime_seconds`, which also holds collection and session
+    /// overhead; the denominator of every share.
+    pub measured_seconds: Option<f64>,
+    /// The part of `measured_seconds` spent in fixture setup and teardown.
+    pub fixture_seconds: Option<f64>,
 }
 
+/// One collected test item (a single parametrized case) and its measured
+/// time, per pytest `--durations` stage.
 #[derive(Debug, Clone, Serialize)]
 pub struct SlowTest {
     pub nodeid: String,
+    /// Total time of the item: `setup_seconds + call_seconds +
+    /// teardown_seconds`. Ranking on the call alone hid tests whose time
+    /// goes into fixture setup.
     pub seconds: f64,
+    pub setup_seconds: f64,
+    pub call_seconds: f64,
+    pub teardown_seconds: f64,
+}
+
+/// One test function's measured cost, summed over its parametrized cases.
+#[derive(Debug, Clone, Serialize)]
+pub struct CostlyFunction {
+    /// pytest's nodeid with the trailing `[...]` case id removed.
+    pub nodeid: String,
+    /// Cases pytest ran (measured, not the static count).
+    pub case_count: u64,
+    pub total_seconds: f64,
+    pub setup_seconds: f64,
+    pub call_seconds: f64,
+    pub teardown_seconds: f64,
+    /// `setup_seconds / total_seconds`, in `0`–`1`; `0` when no time was
+    /// measured.
+    pub setup_share: f64,
+    /// `(setup_seconds + teardown_seconds) / total_seconds`, in `0`–`1`.
+    pub fixture_share: f64,
+    /// A grid whose fixture setup and teardown take the time while the call
+    /// does almost nothing — see [`cost::is_fixture_dominated`].
+    pub fixture_dominated: bool,
+}
+
+/// What share of the measured test time goes to tests carrying one marker
+/// (`--cost-marker NAME`).
+#[derive(Debug, Clone, Serialize)]
+pub struct MarkerShare {
+    /// The marker expression as given, passed to `pytest -m`.
+    pub marker: String,
+    /// Items `pytest -m <marker> --collect-only` selected. `null` when that
+    /// collection failed.
+    pub test_count: Option<u64>,
+    /// Their summed measured time. `null` when either run failed.
+    pub seconds: Option<f64>,
+    /// `seconds` over the summed time of every measured item, in `0`–`1`.
+    /// `null` when either run failed or nothing was measured.
+    pub runtime_share: Option<f64>,
 }
 
 /// One Python test-bearing file.
@@ -262,6 +322,12 @@ pub struct TestRecord {
     /// Signals on this test that a baseline entry accepted, sorted. Empty
     /// unless a baseline is in effect and matched.
     pub accepted_signals: Vec<String>,
+    /// Cases pytest would generate for this function, counted from the
+    /// source: the product of its stacked `parametrize` marks and those of
+    /// its enclosing classes and module. `1` with no `parametrize`; `null`
+    /// when a `parametrize` is present but its cases are not literal — see
+    /// `parametrize.rs`.
+    pub static_case_count: Option<u64>,
 }
 
 impl TestRecord {
@@ -411,6 +477,10 @@ fn empty_inventory(project: Project) -> Inventory {
             runtime_seconds: None,
             line_coverage_pct: None,
             slowest_tests: Vec::new(),
+            costly_functions: Vec::new(),
+            marker_shares: Vec::new(),
+            measured_seconds: None,
+            fixture_seconds: None,
         },
         files: Vec::new(),
         test_functions: Vec::new(),
@@ -635,6 +705,9 @@ fn run_workspace_static(
 /// When `no_coverage` is true, the coverage subprocess is skipped and
 /// `tool.ran_coverage` stays `false`.
 ///
+/// Each of `cost_markers` costs one more `pytest -m <marker> --collect-only`
+/// run and yields one `suite.marker_shares` entry.
+///
 /// `project_package_override` wins over the discovered `Inventory.project.name`
 /// when picking the `--cov=<pkg>` argument. This matches the CLI's
 /// `--project-package` flag.
@@ -645,6 +718,7 @@ pub fn run_with_pytest(
     python_cmd: Option<&[String]>,
     pytest_args: &[String],
     no_coverage: bool,
+    cost_markers: &[String],
     project_package_override: Option<&str>,
     top_n: usize,
     accept_opts: &AcceptOptions,
@@ -690,6 +764,7 @@ pub fn run_with_pytest(
         &pkg,
         pytest_args,
         no_coverage,
+        cost_markers,
     );
     Ok(inv)
 }
@@ -715,9 +790,11 @@ fn invoke_pytest_for_inventory(
     project_package: &str,
     pytest_args: &[String],
     no_coverage: bool,
+    cost_markers: &[String],
 ) {
     // Preflight: probe `import pytest` against the resolved interpreter
-    // before firing the three pytest subprocesses. When the import fails
+    // before firing the pytest subprocesses (collection, durations,
+    // coverage, one per `--cost-marker`). When the import fails
     // we emit a single WARN naming the interpreter + a recovery hint and
     // proceed: static analysis still runs, and the dynamic fields stay
     // null in the emitted JSON. This is purely advisory — we do **not**
@@ -741,6 +818,25 @@ fn invoke_pytest_for_inventory(
 
     inv.suite.test_count = collection.test_count;
     inv.suite.runtime_seconds = durations.runtime_seconds;
+    inv.suite.costly_functions =
+        cost::costly_functions(&durations.cases, cost::COSTLY_FUNCTIONS_CAP);
+    let totals = cost::suite_totals(&durations.cases);
+    inv.suite.measured_seconds = totals.map(|(measured, _)| measured);
+    inv.suite.fixture_seconds = totals.map(|(_, fixture)| fixture);
+    inv.suite.marker_shares = cost_markers
+        .iter()
+        .map(|marker| {
+            let selected = pytest::run_marker_collection(
+                program,
+                extra_python_args,
+                subprocess_cwd,
+                tests_dirs,
+                pytest_args,
+                marker,
+            );
+            cost::marker_share(marker, &durations.cases, selected.as_ref())
+        })
+        .collect();
     inv.suite.slowest_tests = durations.slowest_tests;
 
     let mut ran_coverage = false;
@@ -798,6 +894,7 @@ pub fn run_audit_with_pytest(
     python_cmd: Option<&[String]>,
     pytest_args: &[String],
     no_coverage: bool,
+    cost_markers: &[String],
     project_package_override: Option<&str>,
     top_n: usize,
     member_cwd: MemberCwd,
@@ -816,6 +913,7 @@ pub fn run_audit_with_pytest(
             python_cmd,
             pytest_args,
             no_coverage,
+            cost_markers,
             project_package_override,
             top_n,
             accept_opts,
@@ -842,6 +940,7 @@ pub fn run_audit_with_pytest(
             python_cmd,
             pytest_args,
             no_coverage,
+            cost_markers,
             top_n,
             member_cwd,
             accept_opts,
@@ -855,6 +954,7 @@ pub fn run_audit_with_pytest(
         python_cmd,
         pytest_args,
         no_coverage,
+        cost_markers,
         project_package_override,
         top_n,
         accept_opts,
@@ -870,6 +970,7 @@ fn run_workspace_with_pytest(
     python_cmd: Option<&[String]>,
     pytest_args: &[String],
     no_coverage: bool,
+    cost_markers: &[String],
     top_n: usize,
     member_cwd: MemberCwd,
     accept_opts: &AcceptOptions,
@@ -930,6 +1031,7 @@ fn run_workspace_with_pytest(
             &pkg,
             pytest_args,
             no_coverage,
+            cost_markers,
         );
         if inv.tool.ran_pytest {
             any_ran_pytest = true;
@@ -1178,8 +1280,9 @@ fn run_static_dir_with_options(
     let mut imports_per_file: std::collections::BTreeMap<PathBuf, sut_calls::ImportMap> =
         std::collections::BTreeMap::new();
 
+    let mut conftests = ConftestCache::default();
     for file_path in &files {
-        match parse_single_file(file_path, &inv.project.path) {
+        match parse_single_file(file_path, &inv.project.path, &mut conftests) {
             Ok((file_record, tfs, import_map)) => {
                 imports_per_file.insert(file_record.path.clone(), import_map);
                 inv.files.push(file_record);
@@ -1295,12 +1398,24 @@ fn apply_smells(file: &mut FileRecord, tests: &mut [TestRecord]) {
 fn parse_single_file(
     file_path: &Path,
     project_root: &Path,
+    conftests: &mut ConftestCache,
 ) -> Result<(FileRecord, Vec<TestRecord>, sut_calls::ImportMap)> {
     let source = std::fs::read_to_string(file_path)
         .with_context(|| format!("failed to read {}", file_path.display()))?;
     let rel = relativize(file_path, project_root);
-    let parsed = parser::parse_python_file(&source, &rel)
+    let mut parsed = parser::parse_python_file(&source, &rel)
         .with_context(|| format!("failed to parse {}", file_path.display()))?;
+
+    // The parser already forgot the counts of tests reaching a `params=`
+    // fixture of their own file; do it again with the `conftest.py` files
+    // above it in scope, the file's own fixtures overriding theirs.
+    let mut fixtures = conftests.fixtures_above(file_path, project_root);
+    fixtures.extend(std::mem::take(&mut parsed.fixtures));
+    parametrize::forget_counts_reaching_params(
+        &mut parsed.test_functions,
+        &parsed.requested_fixtures,
+        &fixtures,
+    );
 
     // The parser builds nodeids using the path it was handed (here `rel`),
     // so no rewriting is needed.
@@ -1322,6 +1437,36 @@ fn parse_single_file(
     record.fixture_count = parsed.fixture_count;
 
     Ok((record, test_functions, parsed.import_map))
+}
+
+/// Fixtures of every `conftest.py` read so far, by directory. A directory
+/// without one (or with one that fails to parse) maps to no fixtures.
+#[derive(Default)]
+struct ConftestCache {
+    by_dir: std::collections::BTreeMap<PathBuf, parametrize::Fixtures>,
+}
+
+impl ConftestCache {
+    /// The fixtures the `conftest.py` files from `project_root` down to
+    /// `file`'s directory define, nearer ones overriding farther ones, as
+    /// pytest resolves them.
+    fn fixtures_above(&mut self, file: &Path, project_root: &Path) -> parametrize::Fixtures {
+        let dirs: Vec<&Path> =
+            file.ancestors().skip(1).take_while(|d| d.starts_with(project_root)).collect();
+        let mut merged = parametrize::Fixtures::new();
+        for dir in dirs.into_iter().rev() {
+            let fixtures = self.by_dir.entry(dir.to_path_buf()).or_insert_with(|| {
+                let path = dir.join("conftest.py");
+                std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|src| parser::parse_python_file(&src, &path).ok())
+                    .map(|parsed| parsed.fixtures)
+                    .unwrap_or_default()
+            });
+            merged.extend(fixtures.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        merged
+    }
 }
 
 /// Make `path` relative to `base` for output. Falls back to `path` unchanged

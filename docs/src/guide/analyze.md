@@ -59,8 +59,9 @@ acceptance is per member, because a nodeid is only unique within one.
 
 ## `suite`
 
-Every field here is `null` under `--static-only` and on any pytest failure.
-Check `tool.ran_pytest` and `tool.ran_coverage` before using any of them.
+Every field here is `null` (or `[]` for the arrays) under `--static-only` and
+on any pytest failure. Check `tool.ran_pytest` and `tool.ran_coverage` before
+using any of them.
 
 - `test_count` — count of items pytest collected. **Parametrize is expanded**,
   so this legitimately exceeds the sum of `test_function_count` across `files`.
@@ -70,14 +71,90 @@ Check `tool.ran_pytest` and `tool.ran_coverage` before using any of them.
 - `line_coverage_pct` — line coverage as a percentage in `0`–`100`, not a
   fraction. Suite-wide. There is no per-test or per-file coverage attribution
   anywhere in this schema. `null` = not measured.
-- `slowest_tests` — array of at most 20 entries, descending by duration.
+- `slowest_tests` — array of at most 20 entries, descending by total duration
+  (setup + call + teardown).
+- `costly_functions` — array of the 20 costliest test functions, plus every
+  `fixture_dominated` one past them, descending by `total_seconds`: the
+  measured time of every parametrized case of a function, summed. This is
+  where a many-case grid of cheap-looking cases shows, which `slowest_tests`
+  hides.
+- `marker_shares` — array, one entry per `--cost-marker` in the order given;
+  `[]` when none was passed.
+- `measured_seconds` — summed `seconds` of every item the durations run
+  measured. Smaller than `runtime_seconds`, which also holds collection and
+  session overhead. The denominator of every share below. `null` = not
+  measured.
+- `fixture_seconds` — the part of `measured_seconds` spent in setup and
+  teardown, i.e. in fixtures. `fixture_seconds / measured_seconds` answers
+  "is fixture work our problem" for the whole suite. `null` = not measured.
 
 ### `suite.slowest_tests[]`
 
 - `nodeid` — pytest's nodeid. **Parametrize is expanded**, so this looks like
   `tests/test_x.py::test_y[case-3]`. This is a different string space from
   `test_functions[].nodeid` — see the joining rule under `slow-without-reason`.
-- `seconds` — wall-clock duration of that test item.
+- `seconds` — total duration of that test item: `setup_seconds +
+  call_seconds + teardown_seconds`. Earlier pycoati versions counted the call
+  alone, which made a test whose time goes into fixture setup look fast.
+- `setup_seconds` — time pytest spent in the item's setup phase: building its
+  fixtures.
+- `call_seconds` — time in the test body itself.
+- `teardown_seconds` — time in fixture finalizers after the body.
+
+**Resolution.** pytest prints durations to the hundredth of a second, so
+every stage is a multiple of `0.01` s: a 12 ms fixture reads as `0.01`, a
+4 ms one as `0`. Differences of a tick or two are rounding, and items tied at
+`0.01` are not ranked by anything real. The text views leave out costly
+functions under `0.05` s for that reason; the JSON keeps them.
+
+**Where shared fixtures land.** A module-, class- or session-scoped fixture is
+set up once, inside the setup of the first test that requests it, and torn
+down in the teardown of the last. Its whole cost lands on those one or two
+tests, which may change from run to run. A lone test with a heavy setup is
+usually that, not a per-test cost; a grid paying it on every case is not.
+
+### `suite.costly_functions[]`
+
+- `nodeid` — the function's nodeid: pytest's item nodeid with the trailing
+  `[...]` case id removed. Joins to `test_functions[].nodeid` when pytest ran
+  from the project root (always, outside a workspace; with
+  `--member-cwd member` inside one).
+- `case_count` — cases pytest ran for this function: measured, unlike
+  `test_functions[].static_case_count`.
+- `total_seconds` — `setup_seconds + call_seconds + teardown_seconds`.
+- `setup_seconds`, `call_seconds`, `teardown_seconds` — each stage summed over
+  the function's cases; see `suite.slowest_tests[]`.
+- `setup_share` — `setup_seconds / total_seconds`, a fraction in `0`–`1`
+  (`0` when nothing was measured).
+- `fixture_share` — `(setup_seconds + teardown_seconds) / total_seconds`: the
+  share spent in fixtures, either side of the call. A fixture that rolls back
+  a database or stops a server shows in teardown, not setup.
+- `fixture_dominated` — `true` when all four hold: `case_count >= 2`,
+  `fixture_share >= 0.8`, the mean call per case is under `0.05` s, and
+  `setup_seconds + teardown_seconds >= 0.1` s. A grid checking something cheap
+  through a costly fixture on every case — the sign of a pure fact tested
+  against a database. A single case never qualifies: its heavy setup is
+  usually warm-up or a shared fixture landing on it (see `slowest_tests[]`),
+  and which test gets it changes between runs. The last condition keeps out
+  grids whose only fixture is a millisecond one like `tmp_path`.
+
+pytest exposes no per-fixture timing, so there are no per-fixture totals; a
+fixture's cost shows only as the `setup_seconds` and `teardown_seconds` of the
+tests requesting it.
+
+### `suite.marker_shares[]`
+
+- `marker` — the `--cost-marker` value as given; any `pytest -m` expression.
+- `test_count` — items `pytest -m <marker> --collect-only` selected that the
+  durations run measured, so a `-m` or `-k` in `--pytest-args` narrows it
+  the same way it narrowed the run. When the durations run measured nothing,
+  the whole selection. `null` when that collection failed.
+- `seconds` — the summed `seconds` of those items in the durations run.
+  `null` when either run failed.
+- `runtime_share` — `seconds` over `suite.measured_seconds`, a fraction in
+  `0`–`1`: the share of measured test time. Not over `suite.runtime_seconds`:
+  collection and session overhead are left out of both sides. `null` when either run failed
+  or nothing was measured.
 
 ## `files[]`
 
@@ -295,6 +372,27 @@ analysis reads from here.
   and not comparable across tests. `null` only when the source could not be
   read as UTF-8 — an entry pinned against such a test reports
   `content_changed` rather than silently matching.
+- `static_case_count` — how many cases pytest would generate for this
+  function, counted from the source without running anything: the product of
+  its stacked `@pytest.mark.parametrize` decorators, those on its enclosing
+  classes (and their same-file base classes), and any `parametrize` in a
+  `pytestmark = ...` of the module or class. One mark counts the length of
+  its `argvalues` when that is a list or tuple literal, or a name bound once
+  at module level to one and not touched again there (no second assignment,
+  `+=`, `.append(...)`, item assignment, loop or import of the same name); a
+  multi-name mark (`"a,b"`) counts rows. `1` when the function has no
+  `parametrize`. **`null` when one is present but its cases are not literal**
+  (a comprehension, a call, a splat, a name bound elsewhere or bound in the
+  class body) — never read `null` as `1`. **Also `null` when the test reaches a
+  fixture with `params=`**: one it requests by parameter name or
+  `@pytest.mark.usefixtures`, one those fixtures request in turn, or an
+  autouse one, defined in the test's own file or in a `conftest.py` between
+  its directory and the project root (looked up by name, nearer definitions
+  winning). Not seen at all, so not counted: a `parametrize` reached only
+  through a variable (`@grid`), fixtures from plugins or from a `conftest.py`
+  above the project root, `indirect=True`, and `pytest_generate_tests`
+  hooks. A `parametrize` on a `unittest.TestCase` method is counted although
+  pytest does not apply it. Present in every mode, `--static-only` included.
 - `accepted_signals` — sorted signal names a baseline entry accepted for this
   test, or `[]`. A signal listed here was reviewed and signed off; **it is
   still computed, still scored, and still present in `smell_hits`**. Read this
@@ -643,6 +741,19 @@ exercising anything that justifies it — sleeping, hitting a real service, or
 building far more than it needs.
 
 **Signals.**
+- A `suite.costly_functions[]` entry near the top with `fixture_dominated: true`:
+  every case pays a fixture's setup to check something its body does in
+  milliseconds. The fix is usually a cheaper fixture, a wider fixture scope, or
+  moving the pure check out of the fixture's reach — not fewer cases.
+- A `suite.costly_functions[]` entry with a high `case_count`: the grid itself
+  is the cost. Read the parameters for cases that exercise the same branch.
+- Without pytest, a high `test_functions[].static_case_count` is the same lead
+  as a count, not as time. A `null` count is an unknown, not a small grid:
+  check those too.
+- A single test with a heavy `setup_seconds` and nothing else: first check
+  whether a module- or session-scoped fixture is landing on it (see "Where
+  shared fixtures land" above). If so, the cost belongs to the fixture and
+  moving the test does not remove it.
 - The test appears in `suite.slowest_tests[]` while its `test_functions[]` record
   shows a low `assertion_count` and short `called_names`.
 - A `slowest_tests[]` entry whose `seconds` is an order of magnitude above the
@@ -659,8 +770,9 @@ parameter value can strip incorrectly. Treat an unmatched entry as unjoinable
 and say so in the report rather than guessing.
 
 **Precondition.** `tool.ran_pytest` must be `true`. When it is `false`,
-`slowest_tests` is empty and **this entire pattern is unavailable** — state that
-in your report rather than omitting the pattern silently.
+`slowest_tests` and `costly_functions` are empty and **every timing signal of
+this pattern is unavailable** — state that in your report rather than omitting
+the pattern silently. Only the `static_case_count` lead remains.
 
 **Verify by reading.** Some tests are legitimately slow: they are integration
 tests, or the scenario needs volume. Confirm the time is accidental before

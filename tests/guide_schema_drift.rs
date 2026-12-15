@@ -19,8 +19,9 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 use pycoati::{
-    Accepted, AcceptedFinding, FileRecord, Inventory, Project, SlowTest, SmellHit, StaleAcceptance,
-    Suite, SutCallEntry, SutCalls, TestRecord, ToolInfo, TopSuspicious, WorkspaceInventory,
+    Accepted, AcceptedFinding, CostlyFunction, FileRecord, Inventory, MarkerShare, Project,
+    SlowTest, SmellHit, StaleAcceptance, Suite, SutCallEntry, SutCalls, TestRecord, ToolInfo,
+    TopSuspicious, WorkspaceInventory,
 };
 
 /// An inventory with every nested collection non-empty, so the key walk
@@ -36,7 +37,29 @@ fn populated_inventory() -> Inventory {
             slowest_tests: vec![SlowTest {
                 nodeid: "tests/test_x.py::test_slow".to_string(),
                 seconds: 2.0,
+                setup_seconds: 1.5,
+                call_seconds: 0.4,
+                teardown_seconds: 0.1,
             }],
+            costly_functions: vec![CostlyFunction {
+                nodeid: "tests/test_x.py::test_slow".to_string(),
+                case_count: 1,
+                total_seconds: 2.0,
+                setup_seconds: 1.5,
+                call_seconds: 0.4,
+                teardown_seconds: 0.1,
+                setup_share: 0.75,
+                fixture_share: 0.8,
+                fixture_dominated: false,
+            }],
+            marker_shares: vec![MarkerShare {
+                marker: "database".to_string(),
+                test_count: Some(1),
+                seconds: Some(2.0),
+                runtime_share: Some(1.0),
+            }],
+            measured_seconds: Some(2.0),
+            fixture_seconds: Some(1.6),
         },
         files: vec![FileRecord {
             path: PathBuf::from("tests/test_x.py"),
@@ -67,6 +90,7 @@ fn populated_inventory() -> Inventory {
             suspicion_score: 0.5,
             fingerprint: Some("0123456789abcdef".to_string()),
             accepted_signals: vec!["zero_asserts".to_string()],
+            static_case_count: Some(4),
         }],
         sut_calls: SutCalls {
             by_name: vec![SutCallEntry {
@@ -222,12 +246,16 @@ fn the_walk_actually_reaches_nested_structs() {
         "reason",
         "status",
         "included_in_shortlist",
+        "fixture_dominated",
+        "runtime_share",
+        "fixture_share",
+        "measured_seconds",
     ] {
         assert!(emitted.contains(nested), "key walk never reached nested field `{nested}`");
     }
     assert_eq!(
         emitted.len(),
-        53,
+        68,
         "single-project schema field count changed. If you added or removed an \
          inventory field, update this count AND the field's bullet in \
          docs/src/guide/analyze.md."

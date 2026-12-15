@@ -148,6 +148,13 @@ struct Cli {
     #[arg(long)]
     no_coverage: bool,
 
+    /// Report the share of the measured test time spent in tests carrying
+    /// this pytest marker (any `-m` expression). Repeatable; each one costs
+    /// a `pytest -m <NAME> --collect-only` run. Ignored with
+    /// `--static-only`.
+    #[arg(long, value_name = "NAME")]
+    cost_marker: Vec<String>,
+
     /// Output format. `json` (default) emits the structured `Inventory`
     /// payload; `pretty` emits the aligned-column plain-text view; `summary`
     /// emits a few lines per project (suite figures, the suspicious
@@ -443,6 +450,7 @@ fn run_audit(cli: &Cli) -> Result<()> {
             python_cmd.as_deref(),
             &pytest_args,
             cli.no_coverage,
+            &cli.cost_marker,
             cli.project_package.as_deref(),
             top_n,
             cli.member_cwd.into(),

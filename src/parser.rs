@@ -94,6 +94,7 @@ use crate::mock_api::{
     is_mock_assertion_helper, is_mock_construction_call, is_mocker_patch_head, is_patch_call,
     is_stub_call_head, qualify_unbound_mock_name,
 };
+use crate::parametrize::{self, ModuleConstants};
 use crate::sut_calls::{canonicalize_called_name, dotted_head, is_at_or_under, ImportMap};
 use crate::verification::{
     is_checkable_subprocess_call, is_checked_subprocess_call, is_returncode_check,
@@ -123,6 +124,11 @@ pub struct ParsedFile {
     pub fixture_count: u64,
     /// Per-file import map for Phase 2 sut-call resolution.
     pub import_map: ImportMap,
+    /// The fixtures this file defines, for the case count of tests here and,
+    /// when it is a `conftest.py`, below it.
+    pub fixtures: parametrize::Fixtures,
+    /// The fixtures each test requests by name, by nodeid.
+    pub requested_fixtures: BTreeMap<String, Vec<String>>,
 }
 
 /// Build a tree-sitter parser pre-configured with the Python grammar.
@@ -155,6 +161,14 @@ pub fn parse_python_file(source: &str, file_path: &Path) -> Result<ParsedFile> {
     collect_module_tests(root, bytes, file_path, &import_map, &mut parsed);
     parsed.fixture_count = count_fixture_decorators(root, bytes);
     parsed.import_map = import_map;
+    parsed.fixtures = parametrize::fixture_defs(root, bytes);
+    // The file's own fixtures; callers that know the `conftest.py` files
+    // above it run the same pass again with those added.
+    parametrize::forget_counts_reaching_params(
+        &mut parsed.test_functions,
+        &parsed.requested_fixtures,
+        &parsed.fixtures,
+    );
     Ok(parsed)
 }
 
@@ -187,6 +201,15 @@ struct ClassContext<'a> {
     /// Name prefix a function needs to be collected here: pytest's `test_`
     /// by default, unittest's `test` inside a `TestCase` subclass.
     test_prefix: &'static str,
+    /// Cases every test here is multiplied by before its own decorators:
+    /// the module's `pytestmark`, and the `parametrize` marks of the
+    /// enclosing classes and their same-file bases. `None` when one of them
+    /// is not visible — see [`crate::parametrize`].
+    case_factor: Option<u64>,
+    /// Names bound in the bodies of the enclosing class and its same-file
+    /// bases. A test's decorators are evaluated there, so these names are
+    /// not the module's constants. Empty at module level.
+    class_bindings: &'a BTreeSet<String>,
 }
 
 /// Test-function name prefix collected at module level and in `Test*`
@@ -222,6 +245,7 @@ impl<'a> ClassContext<'a> {
         module_helpers: &'a BTreeSet<String>,
         test_cases: &'a BTreeSet<String>,
         module_names: &'a BTreeSet<String>,
+        case_factor: Option<u64>,
     ) -> Self {
         Self {
             prefix: None,
@@ -231,6 +255,8 @@ impl<'a> ClassContext<'a> {
             test_cases,
             module_names,
             test_prefix: PYTEST_TEST_PREFIX,
+            case_factor,
+            class_bindings: &EMPTY_NAMES,
         }
     }
 }
@@ -243,6 +269,9 @@ struct FileCtx<'a> {
     file_path: &'a Path,
     imports: &'a ImportMap,
     classes: &'a ModuleClasses<'a>,
+    /// Module-level `NAME = <expr>` bindings, read when a `parametrize`
+    /// names its cases through a constant.
+    consts: &'a ModuleConstants<'a>,
 }
 
 /// Iterate the immediate children of the module and dispatch on node kind:
@@ -257,10 +286,17 @@ fn collect_module_tests(
 ) {
     let module_helpers = verifying_helpers(module, source, imports);
     let classes = module_classes(module, source);
-    let file = FileCtx { source, file_path, imports, classes: &classes };
+    let consts = ModuleConstants::collect(module, source);
+    let file = FileCtx { source, file_path, imports, classes: &classes, consts: &consts };
     let test_cases = test_case_classes(&classes, source, imports);
     let module_names = module_level_names(module, source);
-    let module_ctx = ClassContext::module(&module_helpers, &test_cases, &module_names);
+    let module_scope = parametrize::Scope { consts: &consts, shadowed: &EMPTY_NAMES };
+    let module_ctx = ClassContext::module(
+        &module_helpers,
+        &test_cases,
+        &module_names,
+        parametrize::pytestmark_factor(module, source, module_scope),
+    );
     let mut cursor = module.walk();
     for child in module.children(&mut cursor) {
         if let Some((func, decorated)) = unwrap_definition(child, "function_definition") {
@@ -351,6 +387,11 @@ fn collect_class_tests(
     let Some(leaf_shadows) = shadows_at.first() else {
         return;
     };
+    let class_bindings: BTreeSet<String> = mro
+        .iter()
+        .filter_map(|c| c.node.child_by_field_name("body"))
+        .flat_map(|b| parametrize::body_bindings(b, source))
+        .collect();
     let class = ClassContext {
         prefix: Some(&prefix),
         shadows: leaf_shadows,
@@ -359,6 +400,8 @@ fn collect_class_tests(
         test_cases: parent.test_cases,
         module_names: parent.module_names,
         test_prefix: if is_test_case { UNITTEST_TEST_PREFIX } else { PYTEST_TEST_PREFIX },
+        case_factor: class_case_factor(&mro, parent, file),
+        class_bindings: &class_bindings,
     };
 
     // Inherited methods first, the farthest base first, as pytest emits a
@@ -386,6 +429,29 @@ fn collect_class_tests(
             }
         }
     }
+}
+
+/// The case factor of a class's tests before their own decorators: the
+/// enclosing scope's, times the `parametrize` decorators and `pytestmark`
+/// of every class in its same-file MRO (pytest reads marks across the MRO).
+///
+/// Class decorators are evaluated in the enclosing scope, so they see
+/// `parent`'s bindings; a `pytestmark` in a class body sees that body's.
+fn class_case_factor(
+    mro: &[ModuleClass<'_>],
+    parent: ClassContext<'_>,
+    file: FileCtx<'_>,
+) -> Option<u64> {
+    let outer = parametrize::Scope { consts: file.consts, shadowed: parent.class_bindings };
+    mro.iter().fold(parent.case_factor, |acc, class| {
+        let decorators = parametrize::decorators_factor(class.decorated, file.source, outer);
+        let body = class.node.child_by_field_name("body").map_or(Some(1), |b| {
+            let own = parametrize::body_bindings(b, file.source);
+            let scope = parametrize::Scope { consts: file.consts, shadowed: &own };
+            parametrize::pytestmark_factor(b, file.source, scope)
+        });
+        parametrize::combine(acc, parametrize::combine(decorators, body))
+    })
 }
 
 /// A module-level class: its `class_definition` and the
@@ -1106,14 +1172,10 @@ fn try_collect_test_function(
 ) {
     if let Some(name) = node_name(func, file.source) {
         if name.starts_with(class.test_prefix) {
-            let record = build_record(
-                func,
-                decorated,
-                name,
-                file.source,
-                file.file_path,
-                class,
-                file.imports,
+            let record = build_record(func, decorated, name, file, class);
+            out.requested_fixtures.insert(
+                record.nodeid.clone(),
+                parametrize::requested_fixtures(func, decorated, file.source),
             );
             out.mock_construction_count =
                 out.mock_construction_count.saturating_add(record.mock_construction_count);
@@ -1141,11 +1203,10 @@ fn build_record(
     func: Node<'_>,
     decorated: Option<Node<'_>>,
     name: &str,
-    source: &[u8],
-    file_path: &Path,
+    file: FileCtx<'_>,
     class: ClassContext<'_>,
-    imports: &ImportMap,
 ) -> TestRecord {
+    let FileCtx { source, file_path, imports, .. } = file;
     // tree-sitter rows are zero-indexed `usize`. On every supported target
     // `usize` is at most 64 bits, so the cast is exact; `saturating_add`
     // converts to a 1-indexed line number without surfacing a bogus
@@ -1252,6 +1313,14 @@ fn build_record(
         suspicion_score: 0.0,
         fingerprint,
         accepted_signals: Vec::new(),
+        static_case_count: parametrize::combine(
+            class.case_factor,
+            parametrize::decorators_factor(
+                decorated,
+                source,
+                parametrize::Scope { consts: file.consts, shadowed: class.class_bindings },
+            ),
+        ),
     }
 }
 
@@ -1926,7 +1995,7 @@ fn call_head_chain(call: Node<'_>, source: &[u8]) -> Option<String> {
 /// Recursively render an expression as `"a.b.c"`. Returns `None` if the
 /// expression contains anything other than identifiers and `attribute`
 /// nodes — calls, subscripts, parentheses, etc. break the chain.
-fn attribute_chain_text(node: Node<'_>, source: &[u8]) -> Option<String> {
+pub fn attribute_chain_text(node: Node<'_>, source: &[u8]) -> Option<String> {
     match node.kind() {
         "identifier" => node.utf8_text(source).ok().map(String::from),
         "attribute" => {
