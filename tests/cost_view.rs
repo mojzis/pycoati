@@ -54,7 +54,7 @@ fn assert_static_counts(inv: &Value) {
 }
 
 /// The measured view: the grid ranks first on summed time, with its case
-/// count, a high setup share and the setup-dominated flag.
+/// count, a high setup share and the fixture-dominated flag.
 fn assert_measured_cost(inv: &Value) {
     let costly = inv["suite"]["costly_functions"].as_array().expect("costly_functions array");
     let top = &costly[0];
@@ -62,7 +62,7 @@ fn assert_measured_cost(inv: &Value) {
     assert_eq!(top["case_count"], 64);
     let setup_share = top["setup_share"].as_f64().expect("setup_share");
     assert!(setup_share >= 0.8, "setup dominates the grid, got {setup_share}");
-    assert_eq!(top["setup_dominated"], true);
+    assert_eq!(top["fixture_dominated"], true);
     let total = top["total_seconds"].as_f64().expect("total_seconds");
     let parts = ["setup_seconds", "call_seconds", "teardown_seconds"]
         .iter()
@@ -83,7 +83,7 @@ fn assert_measured_cost(inv: &Value) {
         .find(|f| f["nodeid"] == "tests/test_grid.py::test_slow_call")
         .expect("the slow call is measured");
     assert_eq!(slow["case_count"], 1);
-    assert_eq!(slow["setup_dominated"], false);
+    assert_eq!(slow["fixture_dominated"], false);
     assert!(top["total_seconds"].as_f64() > slow["total_seconds"].as_f64());
 
     // The per-item list now carries every stage, and `seconds` is their sum.

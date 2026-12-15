@@ -50,7 +50,7 @@ fn populated_inventory() -> Inventory {
                 teardown_seconds: 0.1,
                 setup_share: 0.75,
                 fixture_share: 0.8,
-                setup_dominated: false,
+                fixture_dominated: false,
             }],
             marker_shares: vec![MarkerShare {
                 marker: "database".to_string(),
@@ -246,7 +246,7 @@ fn the_walk_actually_reaches_nested_structs() {
         "reason",
         "status",
         "included_in_shortlist",
-        "setup_dominated",
+        "fixture_dominated",
         "runtime_share",
         "fixture_share",
         "measured_seconds",

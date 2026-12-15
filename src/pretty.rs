@@ -31,7 +31,7 @@
 //! Top costly functions (measured time over all cases)
 //! ---------------------------------------------------
 //!   total  cases  setup  call  teardown  fixture  nodeid
-//!    …                                     # `setup-dominated` marks a flagged row
+//!    …                                     # `fixture-dominated` marks a flagged row
 //!   (<n> more not shown, under 0.05s each)  # omitted when none
 //!   top <n> = <pct>% of measured test time; fixture setup+teardown <pct>% of it
 //!
@@ -187,8 +187,8 @@ fn render_costly(out: &mut String, inv: &Inventory, top_n: usize) {
         let rows: Vec<[String; 7]> = shown
             .iter()
             .map(|f| {
-                let nodeid = if f.setup_dominated {
-                    format!("{}  [setup-dominated]", f.nodeid)
+                let nodeid = if f.fixture_dominated {
+                    format!("{}  [fixture-dominated]", f.nodeid)
                 } else {
                     f.nodeid.clone()
                 };
@@ -780,15 +780,15 @@ mod tests {
             teardown_seconds: teardown,
             setup_share: setup / total,
             fixture_share: (setup + teardown) / total,
-            setup_dominated: false,
+            fixture_dominated: false,
         }
     }
 
     #[test]
-    fn costly_section_ranks_measured_functions_and_marks_setup_dominated() {
+    fn costly_section_ranks_measured_functions_and_marks_fixture_dominated() {
         let mut inv = empty_inv();
         let mut grid = costly("tests/x.py::test_grid", 64, 19.2, 0.64, 0.0);
-        grid.setup_dominated = true;
+        grid.fixture_dominated = true;
         inv.suite.costly_functions = vec![
             grid,
             costly("tests/x.py::test_slow", 1, 0.0, 3.0, 0.0),
@@ -804,7 +804,7 @@ mod tests {
         let section = "Top costly functions (measured time over all cases)\n\
                        ---------------------------------------------------\n\
                        \x20  total  cases   setup   call  teardown  fixture  nodeid\n\
-                       \x20 19.84s     64  19.20s  0.64s     0.00s      97%  tests/x.py::test_grid  [setup-dominated]\n\
+                       \x20 19.84s     64  19.20s  0.64s     0.00s      97%  tests/x.py::test_grid  [fixture-dominated]\n\
                        \x20  3.00s      1   0.00s  3.00s     0.00s       0%  tests/x.py::test_slow\n\
                        \x20  1.94s      6   0.30s  0.32s     1.32s      84%  tests/x.py::test_teardown\n\
                        \x20 (2 more not shown, under 0.05s each)\n\

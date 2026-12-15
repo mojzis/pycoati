@@ -74,9 +74,10 @@ using any of them.
 - `slowest_tests` — array of at most 20 entries, descending by total duration
   (setup + call + teardown).
 - `costly_functions` — array of the 20 costliest test functions, plus every
-  `setup_dominated` one past them, descending by `total_seconds`: the measured time of every parametrized case of a function,
-  summed. This is where a many-case grid of cheap-looking cases shows, which
-  `slowest_tests` hides.
+  `fixture_dominated` one past them, descending by `total_seconds`: the
+  measured time of every parametrized case of a function, summed. This is
+  where a many-case grid of cheap-looking cases shows, which `slowest_tests`
+  hides.
 - `marker_shares` — array, one entry per `--cost-marker` in the order given;
   `[]` when none was passed.
 - `measured_seconds` — summed `seconds` of every item the durations run
@@ -128,15 +129,14 @@ usually that, not a per-test cost; a grid paying it on every case is not.
 - `fixture_share` — `(setup_seconds + teardown_seconds) / total_seconds`: the
   share spent in fixtures, either side of the call. A fixture that rolls back
   a database or stops a server shows in teardown, not setup.
-- `setup_dominated` — `true` when all four hold: `case_count >= 2`,
+- `fixture_dominated` — `true` when all four hold: `case_count >= 2`,
   `fixture_share >= 0.8`, the mean call per case is under `0.05` s, and
   `setup_seconds + teardown_seconds >= 0.1` s. A grid checking something cheap
   through a costly fixture on every case — the sign of a pure fact tested
   against a database. A single case never qualifies: its heavy setup is
   usually warm-up or a shared fixture landing on it (see `slowest_tests[]`),
   and which test gets it changes between runs. The last condition keeps out
-  grids whose only fixture is a millisecond one like `tmp_path`. Despite the
-  name, teardown counts.
+  grids whose only fixture is a millisecond one like `tmp_path`.
 
 pytest exposes no per-fixture timing, so there are no per-fixture totals; a
 fixture's cost shows only as the `setup_seconds` and `teardown_seconds` of the
@@ -741,7 +741,7 @@ exercising anything that justifies it — sleeping, hitting a real service, or
 building far more than it needs.
 
 **Signals.**
-- A `suite.costly_functions[]` entry near the top with `setup_dominated: true`:
+- A `suite.costly_functions[]` entry near the top with `fixture_dominated: true`:
   every case pays a fixture's setup to check something its body does in
   milliseconds. The fix is usually a cheaper fixture, a wider fixture scope, or
   moving the pure check out of the fixture's reach — not fewer cases.

@@ -145,7 +145,7 @@ pub struct Suite {
     pub slowest_tests: Vec<SlowTest>,
     /// Test functions ranked by measured time summed over their
     /// parametrized cases — see [`CostlyFunction`]. The first
-    /// [`cost::COSTLY_FUNCTIONS_CAP`], plus any setup-dominated one past
+    /// [`cost::COSTLY_FUNCTIONS_CAP`], plus any fixture-dominated one past
     /// them.
     pub costly_functions: Vec<CostlyFunction>,
     /// One entry per `--cost-marker`, in the order given.
@@ -189,8 +189,8 @@ pub struct CostlyFunction {
     /// `(setup_seconds + teardown_seconds) / total_seconds`, in `0`–`1`.
     pub fixture_share: f64,
     /// A grid whose fixture setup and teardown take the time while the call
-    /// does almost nothing — see [`cost::is_setup_dominated`].
-    pub setup_dominated: bool,
+    /// does almost nothing — see [`cost::is_fixture_dominated`].
+    pub fixture_dominated: bool,
 }
 
 /// What share of the measured test time goes to tests carrying one marker

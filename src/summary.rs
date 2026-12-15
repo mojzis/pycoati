@@ -16,8 +16,8 @@
 //!   0.40  tests/test_a.py::test_two
 //! slowest tests, 1.00s and over (1):          # omitted when empty
 //!   3.21s  tests/test_a.py::test_slow
-//! costliest parametrized functions (1):       # 1.00s and over, or setup-dominated
-//!   19.84s  64 cases  fixture 97%  tests/test_a.py::test_grid  setup-dominated
+//! costliest parametrized functions (1):       # 1.00s and over, or fixture-dominated
+//!   19.84s  64 cases  fixture 97%  tests/test_a.py::test_grid  fixture-dominated
 //! costly functions: top 3 = 80.1% of measured test time; fixture setup+teardown 64.0% of it
 //! marker database: 62.0% of measured test time, 885 tests  # one per --cost-marker
 //! stale accept entries (1):                    # omitted when empty
@@ -108,7 +108,7 @@ fn render_body(out: &mut String, inv: &Inventory) {
 }
 
 /// The cost lines. Measured: parametrized functions of 1 s and over, and
-/// setup-dominated ones whatever their total — a single-case function is
+/// fixture-dominated ones whatever their total — a single-case function is
 /// already under "slowest tests" — then what share of the measured time
 /// the costly list explains. Not measured: the largest static grids.
 fn render_costly(out: &mut String, inv: &Inventory) {
@@ -120,13 +120,15 @@ fn render_costly(out: &mut String, inv: &Inventory) {
         .suite
         .costly_functions
         .iter()
-        .filter(|f| (f.case_count > 1 && f.total_seconds >= SLOW_TEST_SECONDS) || f.setup_dominated)
+        .filter(|f| {
+            (f.case_count > 1 && f.total_seconds >= SLOW_TEST_SECONDS) || f.fixture_dominated
+        })
         .take(COSTLY_FUNCTIONS_SHOWN)
         .collect();
     if !costly.is_empty() {
         let _ = writeln!(out, "costliest parametrized functions ({}):", costly.len());
         for f in costly {
-            let flag = if f.setup_dominated { "  setup-dominated" } else { "" };
+            let flag = if f.fixture_dominated { "  fixture-dominated" } else { "" };
             let _ = writeln!(
                 out,
                 "  {:.2}s  {} cases  fixture {:.0}%  {}{flag}",
@@ -238,7 +240,7 @@ mod tests {
             teardown_seconds: 0.0,
             setup_share: share,
             fixture_share: share,
-            setup_dominated: flagged,
+            fixture_dominated: flagged,
         }
     }
 
@@ -299,7 +301,7 @@ mod tests {
              slowest tests, 1.00s and over (1):\n\
              \x20 3.21s  tests/x.py::test_slow\n\
              costliest parametrized functions (1):\n\
-             \x20 19.84s  64 cases  fixture 97%  tests/x.py::test_grid  setup-dominated\n\
+             \x20 19.84s  64 cases  fixture 97%  tests/x.py::test_grid  fixture-dominated\n\
              costly functions: top 3 = 78.5% of measured test time; fixture setup+teardown 66.7% of it\n\
              marker database: 62.0% of measured test time, 885 tests\n\
              stale accept entries (1):\n\
@@ -318,7 +320,7 @@ mod tests {
         let out = render(&inv);
         assert!(
             out.contains(
-                "costliest parametrized functions (1):\n  0.40s  3 cases  fixture 95%  tests/x.py::test_small_grid  setup-dominated\n"
+                "costliest parametrized functions (1):\n  0.40s  3 cases  fixture 95%  tests/x.py::test_small_grid  fixture-dominated\n"
             ),
             "got: {out}"
         );

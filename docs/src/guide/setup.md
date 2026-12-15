@@ -92,7 +92,7 @@ pycoati . --format pretty
   coverage, `ran_pytest` and `ran_coverage`, the `top_suspicious` tests with
   their scores, the `slowest_tests` entries of 1 second and over, up to five
   `costly_functions` with more than one case and 1 second or more (or
-  `setup_dominated`), how much of the measured time the costly list and
+  `fixture_dominated`), how much of the measured time the costly list and
   fixture work account for, one line per `--cost-marker`, and the
   `accepted.stale` entries. Under `--static-only` the cost lines are the five
   largest grids by `static_case_count` and the number whose size is unknown. It picks the work and

@@ -30,28 +30,28 @@ pub const DURATION_RESOLUTION_SECONDS: f64 = 0.01;
 /// is mostly rounding. The JSON keeps them.
 pub const COSTLY_ROW_MIN_SECONDS: f64 = 0.05;
 
-/// A function is setup-dominated when it has at least this many cases …
+/// A function is fixture-dominated when it has at least this many cases …
 ///
 /// A cheap fact repeated through a costly fixture is a grid. A single test
 /// with a slow setup is usually warm-up or a module- or session-scoped
 /// fixture landing on the first test that requests it, and which test that
 /// is changes between runs.
-pub const SETUP_DOMINATED_MIN_CASES: u64 = 2;
+pub const FIXTURE_DOMINATED_MIN_CASES: u64 = 2;
 
 /// … at least this share of its summed time is fixture work, setup plus
 /// teardown (`fixture_share`) …
-pub const SETUP_DOMINATED_SHARE: f64 = 0.8;
+pub const FIXTURE_DOMINATED_SHARE: f64 = 0.8;
 
 /// … its mean call per case is under this many seconds (the test body
 /// itself checks something cheap) …
-pub const SETUP_DOMINATED_MAX_MEAN_CALL_SECONDS: f64 = 0.05;
+pub const FIXTURE_DOMINATED_MAX_MEAN_CALL_SECONDS: f64 = 0.05;
 
 /// … and its setup plus teardown adds up to at least this many seconds.
 ///
 /// Without the floor, every grid requesting a millisecond fixture such as
 /// `tmp_path` would qualify: its share is high, but there is nothing worth
 /// saving.
-pub const SETUP_DOMINATED_MIN_FIXTURE_SECONDS: f64 = 0.1;
+pub const FIXTURE_DOMINATED_MIN_FIXTURE_SECONDS: f64 = 0.1;
 
 /// The test function a pytest item belongs to: its nodeid with a trailing
 /// `[...]` case id removed. The bracket is searched for after the first
@@ -71,15 +71,15 @@ pub fn function_nodeid(nodeid: &str) -> &str {
 
 /// Whether a function's time is fixture work it pays, case after case, for
 /// a cheap check: the signature of a pure fact tested through a costly
-/// fixture. See the four `SETUP_DOMINATED_*` constants.
-pub fn is_setup_dominated(f: &CostlyFunction) -> bool {
-    if f.case_count < SETUP_DOMINATED_MIN_CASES {
+/// fixture. See the four `FIXTURE_DOMINATED_*` constants.
+pub fn is_fixture_dominated(f: &CostlyFunction) -> bool {
+    if f.case_count < FIXTURE_DOMINATED_MIN_CASES {
         return false;
     }
     let mean_call = f.call_seconds / f.case_count as f64;
-    f.fixture_share >= SETUP_DOMINATED_SHARE
-        && mean_call < SETUP_DOMINATED_MAX_MEAN_CALL_SECONDS
-        && f.setup_seconds + f.teardown_seconds >= SETUP_DOMINATED_MIN_FIXTURE_SECONDS
+    f.fixture_share >= FIXTURE_DOMINATED_SHARE
+        && mean_call < FIXTURE_DOMINATED_MAX_MEAN_CALL_SECONDS
+        && f.setup_seconds + f.teardown_seconds >= FIXTURE_DOMINATED_MIN_FIXTURE_SECONDS
 }
 
 /// Summed time of every measured item, and the part of it spent in setup
@@ -97,7 +97,7 @@ pub fn suite_totals(cases: &[SlowTest]) -> Option<(f64, f64)> {
 
 /// Sum the measured items per test function, rank by total time
 /// descending (ties by nodeid), and keep the first `cap` plus every
-/// setup-dominated one past them.
+/// fixture-dominated one past them.
 pub fn costly_functions(cases: &[SlowTest], cap: usize) -> Vec<CostlyFunction> {
     let mut by_function: BTreeMap<&str, CostlyFunction> = BTreeMap::new();
     for case in cases {
@@ -111,7 +111,7 @@ pub fn costly_functions(cases: &[SlowTest], cap: usize) -> Vec<CostlyFunction> {
             teardown_seconds: 0.0,
             setup_share: 0.0,
             fixture_share: 0.0,
-            setup_dominated: false,
+            fixture_dominated: false,
         });
         f.case_count += 1;
         f.total_seconds += case.seconds;
@@ -126,21 +126,21 @@ pub fn costly_functions(cases: &[SlowTest], cap: usize) -> Vec<CostlyFunction> {
                 |part: f64| if f.total_seconds > 0.0 { part / f.total_seconds } else { 0.0 };
             f.setup_share = share(f.setup_seconds);
             f.fixture_share = share(f.setup_seconds + f.teardown_seconds);
-            f.setup_dominated = is_setup_dominated(&f);
+            f.fixture_dominated = is_fixture_dominated(&f);
             f
         })
         .collect();
     ranked.sort_by(|a, b| {
         b.total_seconds.total_cmp(&a.total_seconds).then_with(|| a.nodeid.cmp(&b.nodeid))
     });
-    // The first `cap`, plus every setup-dominated function past them: a
+    // The first `cap`, plus every fixture-dominated function past them: a
     // flagged grid just under the cap would otherwise drop out of the list
     // on a run where it ranks 21st, and the flagged set would change with
     // it.
     let mut kept = 0;
     ranked.retain(|f| {
         kept += 1;
-        kept <= cap || f.setup_dominated
+        kept <= cap || f.fixture_dominated
     });
     ranked
 }
@@ -282,9 +282,9 @@ mod tests {
         let expected_setup: f64 = 64.0 * 0.3;
         assert!((ranked[0].setup_seconds - expected_setup).abs() < 1e-9);
         assert!((ranked[0].setup_share - 0.3 / 0.31).abs() < 1e-9);
-        assert!(ranked[0].setup_dominated);
+        assert!(ranked[0].fixture_dominated);
         assert_eq!(ranked[1].nodeid, "tests/a.py::test_slow");
-        assert!(!ranked[1].setup_dominated);
+        assert!(!ranked[1].fixture_dominated);
     }
 
     #[test]
@@ -297,7 +297,7 @@ mod tests {
     }
 
     #[test]
-    fn a_setup_dominated_grid_past_the_cap_is_kept() {
+    fn a_fixture_dominated_grid_past_the_cap_is_kept() {
         let mut cases: Vec<SlowTest> =
             (0..3).map(|i| case(&format!("tests/a.py::slow{i}"), 0.0, 5.0, 0.0)).collect();
         cases.extend((0..24).map(|i| case(&format!("tests/a.py::grid[{i}]"), 0.04, 0.0, 0.0)));
@@ -305,7 +305,7 @@ mod tests {
         let ranked = costly_functions(&cases, 2);
         let ids: Vec<&str> = ranked.iter().map(|f| f.nodeid.as_str()).collect();
         assert_eq!(ids, vec!["tests/a.py::slow0", "tests/a.py::slow1", "tests/a.py::grid"]);
-        assert!(ranked[2].setup_dominated);
+        assert!(ranked[2].fixture_dominated);
     }
 
     fn function(cases: u64, setup: f64, call: f64, teardown: f64) -> CostlyFunction {
@@ -319,38 +319,38 @@ mod tests {
             teardown_seconds: teardown,
             setup_share: setup / total,
             fixture_share: (setup + teardown) / total,
-            setup_dominated: false,
+            fixture_dominated: false,
         }
     }
 
     #[test]
-    fn setup_dominated_thresholds_are_pinned() {
-        assert_eq!(SETUP_DOMINATED_MIN_CASES, 2);
-        assert!((SETUP_DOMINATED_SHARE - 0.8).abs() < f64::EPSILON);
-        assert!((SETUP_DOMINATED_MAX_MEAN_CALL_SECONDS - 0.05).abs() < f64::EPSILON);
-        assert!((SETUP_DOMINATED_MIN_FIXTURE_SECONDS - 0.1).abs() < f64::EPSILON);
+    fn fixture_dominated_thresholds_are_pinned() {
+        assert_eq!(FIXTURE_DOMINATED_MIN_CASES, 2);
+        assert!((FIXTURE_DOMINATED_SHARE - 0.8).abs() < f64::EPSILON);
+        assert!((FIXTURE_DOMINATED_MAX_MEAN_CALL_SECONDS - 0.05).abs() < f64::EPSILON);
+        assert!((FIXTURE_DOMINATED_MIN_FIXTURE_SECONDS - 0.1).abs() < f64::EPSILON);
         assert!((COSTLY_ROW_MIN_SECONDS - 0.05).abs() < f64::EPSILON);
     }
 
     #[test]
-    fn setup_dominated_needs_share_cheap_call_and_the_floor() {
+    fn fixture_dominated_needs_share_cheap_call_and_the_floor() {
         // At the share boundary: 0.8 qualifies.
-        assert!(is_setup_dominated(&function(10, 0.8, 0.2 - 1e-12, 0.0)));
+        assert!(is_fixture_dominated(&function(10, 0.8, 0.2 - 1e-12, 0.0)));
         // Share just under.
-        assert!(!is_setup_dominated(&function(10, 0.79, 0.21, 0.0)));
+        assert!(!is_fixture_dominated(&function(10, 0.79, 0.21, 0.0)));
         // Mean call per case at the bound does not qualify; under does.
-        assert!(!is_setup_dominated(&function(2, 1.0, 0.1, 0.0)));
-        assert!(is_setup_dominated(&function(2, 1.0, 0.09, 0.0)));
+        assert!(!is_fixture_dominated(&function(2, 1.0, 0.1, 0.0)));
+        assert!(is_fixture_dominated(&function(2, 1.0, 0.09, 0.0)));
         // A cheap fixture is not worth flagging.
-        assert!(!is_setup_dominated(&function(10, 0.09, 0.001, 0.0)));
+        assert!(!is_fixture_dominated(&function(10, 0.09, 0.001, 0.0)));
     }
 
     #[test]
-    fn a_single_case_is_never_setup_dominated() {
+    fn a_single_case_is_never_fixture_dominated() {
         // The false flags of the run-6 lab: one test, ~0.12 s of setup
         // (warm-up, or a session fixture landing on it), a trivial call.
-        assert!(!is_setup_dominated(&function(1, 0.12, 0.001, 0.0)));
-        assert!(!is_setup_dominated(&function(1, 5.0, 0.001, 0.0)));
+        assert!(!is_fixture_dominated(&function(1, 0.12, 0.001, 0.0)));
+        assert!(!is_fixture_dominated(&function(1, 5.0, 0.001, 0.0)));
     }
 
     #[test]
@@ -358,13 +358,13 @@ mod tests {
         // 68% teardown, as introspect's loopback-host grid: setup alone is
         // far under the share, setup plus teardown is over it.
         let f = function(6, 0.3, 0.02, 1.32);
-        assert!(f.setup_share < SETUP_DOMINATED_SHARE);
-        assert!(is_setup_dominated(&f));
+        assert!(f.setup_share < FIXTURE_DOMINATED_SHARE);
+        assert!(is_fixture_dominated(&f));
         let cases: Vec<SlowTest> =
             (0..6).map(|i| case(&format!("tests/a.py::t[{i}]"), 0.05, 0.003, 0.22)).collect();
         let ranked = costly_functions(&cases, COSTLY_FUNCTIONS_CAP);
         assert!((ranked[0].fixture_share - 0.27 / 0.273).abs() < 1e-9);
-        assert!(ranked[0].setup_dominated);
+        assert!(ranked[0].fixture_dominated);
     }
 
     #[test]
