@@ -73,8 +73,8 @@ using any of them.
   anywhere in this schema. `null` = not measured.
 - `slowest_tests` — array of at most 20 entries, descending by total duration
   (setup + call + teardown).
-- `costly_functions` — array of at most 20 test functions, descending by
-  `total_seconds`: the measured time of every parametrized case of a function,
+- `costly_functions` — array of the 20 costliest test functions, plus every
+  `setup_dominated` one past them, descending by `total_seconds`: the measured time of every parametrized case of a function,
   summed. This is where a many-case grid of cheap-looking cases shows, which
   `slowest_tests` hides.
 - `marker_shares` — array, one entry per `--cost-marker` in the order given;

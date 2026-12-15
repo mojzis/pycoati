@@ -96,7 +96,8 @@ pub fn suite_totals(cases: &[SlowTest]) -> Option<(f64, f64)> {
 }
 
 /// Sum the measured items per test function, rank by total time
-/// descending (ties by nodeid), and keep the first `cap`.
+/// descending (ties by nodeid), and keep the first `cap` plus every
+/// setup-dominated one past them.
 pub fn costly_functions(cases: &[SlowTest], cap: usize) -> Vec<CostlyFunction> {
     let mut by_function: BTreeMap<&str, CostlyFunction> = BTreeMap::new();
     for case in cases {
@@ -132,7 +133,15 @@ pub fn costly_functions(cases: &[SlowTest], cap: usize) -> Vec<CostlyFunction> {
     ranked.sort_by(|a, b| {
         b.total_seconds.total_cmp(&a.total_seconds).then_with(|| a.nodeid.cmp(&b.nodeid))
     });
-    ranked.truncate(cap);
+    // The first `cap`, plus every setup-dominated function past them: a
+    // flagged grid just under the cap would otherwise drop out of the list
+    // on a run where it ranks 21st, and the flagged set would change with
+    // it.
+    let mut kept = 0;
+    ranked.retain(|f| {
+        kept += 1;
+        kept <= cap || f.setup_dominated
+    });
     ranked
 }
 
@@ -285,6 +294,18 @@ mod tests {
         let ranked = costly_functions(&cases, 2);
         assert_eq!(ranked.len(), 2);
         assert_eq!(ranked[0].nodeid, "tests/a.py::t4");
+    }
+
+    #[test]
+    fn a_setup_dominated_grid_past_the_cap_is_kept() {
+        let mut cases: Vec<SlowTest> =
+            (0..3).map(|i| case(&format!("tests/a.py::slow{i}"), 0.0, 5.0, 0.0)).collect();
+        cases.extend((0..24).map(|i| case(&format!("tests/a.py::grid[{i}]"), 0.04, 0.0, 0.0)));
+        cases.push(case("tests/a.py::plain", 0.0, 0.5, 0.0));
+        let ranked = costly_functions(&cases, 2);
+        let ids: Vec<&str> = ranked.iter().map(|f| f.nodeid.as_str()).collect();
+        assert_eq!(ids, vec!["tests/a.py::slow0", "tests/a.py::slow1", "tests/a.py::grid"]);
+        assert!(ranked[2].setup_dominated);
     }
 
     fn function(cases: u64, setup: f64, call: f64, teardown: f64) -> CostlyFunction {

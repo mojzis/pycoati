@@ -144,8 +144,9 @@ pub struct Suite {
     pub line_coverage_pct: Option<f64>,
     pub slowest_tests: Vec<SlowTest>,
     /// Test functions ranked by measured time summed over their
-    /// parametrized cases — see [`CostlyFunction`]. Capped at
-    /// [`cost::COSTLY_FUNCTIONS_CAP`].
+    /// parametrized cases — see [`CostlyFunction`]. The first
+    /// [`cost::COSTLY_FUNCTIONS_CAP`], plus any setup-dominated one past
+    /// them.
     pub costly_functions: Vec<CostlyFunction>,
     /// One entry per `--cost-marker`, in the order given.
     pub marker_shares: Vec<MarkerShare>,
