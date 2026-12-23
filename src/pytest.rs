@@ -20,11 +20,13 @@
 //! and a `tracing::warn!` so the rest of the inventory still serializes.
 
 use std::collections::{BTreeSet, HashMap};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::Context;
 
+use crate::fixture_timing::Plugin;
 use crate::SlowTest;
 
 /// Top-N cap on `Suite.slowest_tests`. Hardcoded in Run 2; a future
@@ -103,7 +105,8 @@ pub fn run_collection(
     args.extend(tests_dirs.iter().map(|d| d.display().to_string()));
     args.extend(pytest_args.iter().cloned());
 
-    let Some((stdout, _exit_code)) = run_pytest(program, &args, project_root, "collection") else {
+    let Some((stdout, _exit_code)) = run_pytest(program, &args, project_root, "collection", &[])
+    else {
         return CollectionOutcome::default();
     };
 
@@ -117,13 +120,14 @@ pub fn run_collection(
 }
 
 /// Invoke `pytest --durations=0 -q <tests_dirs…>` and parse runtime + the
-/// slowest-tests section.
+/// slowest-tests section. `fixture_timing` rides along on the same run.
 pub fn run_durations(
     program: &str,
     extra_python_args: &[String],
     project_root: &Path,
     tests_dirs: &[PathBuf],
     pytest_args: &[String],
+    fixture_timing: Option<&Plugin>,
 ) -> DurationsOutcome {
     let mut args: Vec<String> = extra_python_args.to_vec();
     // `--durations=0` asks pytest to report every test's duration. Recent
@@ -144,10 +148,18 @@ pub fn run_durations(
         "--durations-min=0".into(),
         "-q".into(),
     ]);
+    // Ahead of `pytest_args`: a `--` there turns what follows into paths.
+    if fixture_timing.is_some() {
+        args.extend(Plugin::args());
+    }
     args.extend(tests_dirs.iter().map(|d| d.display().to_string()));
     args.extend(pytest_args.iter().cloned());
 
-    let Some((stdout, _exit_code)) = run_pytest(program, &args, project_root, "durations") else {
+    let envs = fixture_timing.map(Plugin::envs);
+    let envs = envs.as_ref().map_or(&[][..], |e| &e[..]);
+
+    let Some((stdout, _exit_code)) = run_pytest(program, &args, project_root, "durations", envs)
+    else {
         return DurationsOutcome::default();
     };
 
@@ -200,7 +212,7 @@ pub fn run_marker_collection(
     args.extend(["-m".into(), marker.to_string()]);
 
     let label = format!("marker collection ({marker})");
-    let (stdout, exit_code) = run_pytest(program, &args, project_root, &label)?;
+    let (stdout, exit_code) = run_pytest(program, &args, project_root, &label, &[])?;
     marker_selection(&stdout, exit_code).or_else(|| {
         tracing::warn!(
             marker,
@@ -251,9 +263,11 @@ fn run_pytest(
     args: &[String],
     project_root: &Path,
     label: &str,
+    envs: &[(&str, OsString)],
 ) -> Option<(String, i32)> {
     let output = Command::new(program)
         .args(args)
+        .envs(envs.iter().map(|(k, v)| (k, v)))
         .current_dir(project_root)
         .output()
         .with_context(|| format!("failed to launch pytest for {label}"));

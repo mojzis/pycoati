@@ -19,9 +19,9 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 use pycoati::{
-    Accepted, AcceptedFinding, CostlyFunction, FileRecord, Inventory, MarkerShare, Project,
-    SlowTest, SmellHit, StaleAcceptance, Suite, SutCallEntry, SutCalls, TestRecord, ToolInfo,
-    TopSuspicious, WorkspaceInventory,
+    Accepted, AcceptedFinding, CostlyFunction, FileRecord, FixtureTiming, Inventory, MarkerShare,
+    Project, SlowTest, SmellHit, StaleAcceptance, Suite, SutCallEntry, SutCalls, TestRecord,
+    ToolInfo, TopSuspicious, WorkspaceInventory,
 };
 
 /// An inventory with every nested collection non-empty, so the key walk
@@ -60,6 +60,14 @@ fn populated_inventory() -> Inventory {
             }],
             measured_seconds: Some(2.0),
             fixture_seconds: Some(1.6),
+            fixture_timings: Some(vec![FixtureTiming {
+                name: "db".to_string(),
+                scope: "function".to_string(),
+                defined_at: "tests/conftest.py:7".to_string(),
+                setup_count: 1,
+                total_seconds: 1.5,
+                test_count: 1,
+            }]),
         },
         files: vec![FileRecord {
             path: PathBuf::from("tests/test_x.py"),
@@ -250,12 +258,13 @@ fn the_walk_actually_reaches_nested_structs() {
         "runtime_share",
         "fixture_share",
         "measured_seconds",
+        "setup_count",
     ] {
         assert!(emitted.contains(nested), "key walk never reached nested field `{nested}`");
     }
     assert_eq!(
         emitted.len(),
-        68,
+        72,
         "single-project schema field count changed. If you added or removed an \
          inventory field, update this count AND the field's bullet in \
          docs/src/guide/analyze.md."
