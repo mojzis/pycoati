@@ -40,6 +40,12 @@
 //! `Top costly functions (static case count, not time)`, followed by a
 //! `grid size unknown (<n>)` list of the counts that could not be read.
 //!
+//! Top costly fixtures (setup time, teardown not included)  # only with --fixture-timing
+//! -------------------------------------------------------
+//!   total  setups  tests  scope  fixture  defined at
+//!    …
+//!   (<n> more not shown)                  # omitted when none
+//!
 //! In the per-test `asserts` column, `2+1x` means two syntactic assertions
 //! plus one external-verification call site (a checked child process — see
 //! [`crate::verification`]), and `0+2h` means two assertion-helper calls
@@ -114,6 +120,7 @@ pub fn render(inv: &Inventory, top_n: usize) -> String {
     out.push('\n');
     render_costly(&mut out, inv, top_n);
     out.push('\n');
+    render_fixtures(&mut out, inv, top_n);
     render_accepted(&mut out, inv);
     render_top_files(&mut out, inv, top_n);
     out.push('\n');
@@ -219,6 +226,41 @@ fn render_costly(out: &mut String, inv: &Inventory, top_n: usize) {
     if let Some(text) = crate::cost::coverage_text(&shown, &inv.suite) {
         let _ = writeln!(out, "  {text}");
     }
+}
+
+/// Render "Top costly fixtures". Nothing at all when fixtures were not
+/// timed.
+fn render_fixtures(out: &mut String, inv: &Inventory, top_n: usize) {
+    let Some(timings) = &inv.suite.fixture_timings else { return };
+    render_section_header(out, "Top costly fixtures (setup time, teardown not included)");
+    let shown = &timings[..timings.len().min(top_n)];
+    if shown.is_empty() {
+        out.push_str("  (none)\n");
+    } else {
+        let rows: Vec<[String; 6]> = shown
+            .iter()
+            .map(|f| {
+                [
+                    format!("{:.2}s", f.total_seconds),
+                    f.setup_count.to_string(),
+                    f.test_count.to_string(),
+                    f.scope.clone(),
+                    f.name.clone(),
+                    f.defined_at.clone(),
+                ]
+            })
+            .collect();
+        write_right_aligned_table(
+            out,
+            ["total", "setups", "tests", "scope", "fixture", "defined at"],
+            &rows,
+        );
+    }
+    let hidden = timings.len() - shown.len();
+    if hidden > 0 {
+        let _ = writeln!(out, "  ({hidden} more not shown)");
+    }
+    out.push('\n');
 }
 
 fn render_static_costly(out: &mut String, inv: &Inventory, top_n: usize) {
@@ -609,6 +651,7 @@ mod tests {
                 marker_shares: Vec::new(),
                 measured_seconds: None,
                 fixture_seconds: None,
+                fixture_timings: None,
             },
             files: Vec::new(),
             test_functions: Vec::new(),
@@ -815,6 +858,37 @@ mod tests {
         let costly = out.find("Top costly functions").expect("costly section");
         let files = out.find("Top suspicious files").expect("files section");
         assert!(suspicious < costly && costly < files);
+    }
+
+    #[test]
+    fn fixture_section_lists_the_top_and_counts_the_rest() {
+        let mut inv = empty_inv();
+        assert!(!render(&inv, 20).contains("Top costly fixtures"), "absent when not timed");
+
+        let timing = |name: &str, scope: &str, setups, seconds, tests| crate::FixtureTiming {
+            name: name.to_string(),
+            scope: scope.to_string(),
+            defined_at: "tests/conftest.py:7".to_string(),
+            setup_count: setups,
+            total_seconds: seconds,
+            test_count: tests,
+        };
+        inv.suite.fixture_timings = Some(vec![
+            timing("seeded_db", "function", 64, 0.65, 64),
+            timing("server", "session", 1, 0.05, 3),
+            timing("settings", "function", 2, 0.0, 2),
+        ]);
+        let section = "Top costly fixtures (setup time, teardown not included)\n\
+                       -------------------------------------------------------\n\
+                       \x20 total  setups  tests     scope    fixture  defined at\n\
+                       \x20 0.65s      64     64  function  seeded_db  tests/conftest.py:7\n\
+                       \x20 0.05s       1      3   session     server  tests/conftest.py:7\n\
+                       \x20 (1 more not shown)\n\nTop suspicious files\n";
+        let out = render(&inv, 2);
+        assert!(out.contains(section), "got:\n{out}");
+
+        inv.suite.fixture_timings = Some(Vec::new());
+        assert!(render(&inv, 20).contains("teardown not included)\n-------------------------------------------------------\n  (none)\n"));
     }
 
     #[test]

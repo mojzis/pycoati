@@ -87,6 +87,9 @@ using any of them.
 - `fixture_seconds` — the part of `measured_seconds` spent in setup and
   teardown, i.e. in fixtures. `fixture_seconds / measured_seconds` answers
   "is fixture work our problem" for the whole suite. `null` = not measured.
+- `fixture_timings` — array, one entry per fixture that was set up, descending
+  by `total_seconds`; uncapped. Filled only with `--fixture-timing`. `null` =
+  not measured, `[]` = measured and no fixture was set up.
 
 ### `suite.slowest_tests[]`
 
@@ -138,9 +141,34 @@ usually that, not a per-test cost; a grid paying it on every case is not.
   and which test gets it changes between runs. The last condition keeps out
   grids whose only fixture is a millisecond one like `tmp_path`.
 
-pytest exposes no per-fixture timing, so there are no per-fixture totals; a
-fixture's cost shows only as the `setup_seconds` and `teardown_seconds` of the
-tests requesting it.
+These stages sum every fixture a test requests. For the split by fixture,
+rerun with `--fixture-timing` and read `suite.fixture_timings[]`.
+
+### `suite.fixture_timings[]`
+
+- `name` — the fixture's name. Not unique: an override of a parent
+  `conftest.py`'s fixture is a separate entry. `setup_method`, `setUpClass`
+  and the like appear as `_xunit_…` and `_unittest_…` entries defined in
+  `_pytest`; the name ends in the class, function or module they belong to.
+- `scope` — `function`, `class`, `module`, `package` or `session`.
+- `defined_at` — `path:line` relative to the directory pytest ran in, or the
+  module name for a fixture from an installed package (`_pytest.tmpdir`).
+- `setup_count` — times the fixture was set up, failed setups included. A
+  session-scoped fixture counts once per process, so once per worker under
+  pytest-xdist; a `params=` fixture counts once per parameter it switches to.
+  A worker that crashes reports nothing, so its share is missing.
+- `total_seconds` — time in the fixture's own setup, summed over
+  `setup_count`. The fixtures it requests are counted under their own entries,
+  so entries do not overlap. Teardown is not included. Measured with a clock,
+  not rounded to pytest's `0.01` s, so it does not add up exactly to
+  `suite.fixture_seconds`.
+- `test_count` — tests that requested it, directly or through another
+  fixture; tests skipped by a mark do not count. Parametrize is expanded. A
+  shared fixture fetched only through `request.getfixturevalue` is counted for
+  the test that set it up, not for later ones that reuse it.
+
+A function-scoped fixture with a `setup_count` in the hundreds and a high
+`total_seconds` is the candidate for a wider scope or a cheaper build.
 
 ### `suite.marker_shares[]`
 
@@ -743,8 +771,9 @@ building far more than it needs.
 **Signals.**
 - A `suite.costly_functions[]` entry near the top with `fixture_dominated: true`:
   every case pays a fixture's setup to check something its body does in
-  milliseconds. The fix is usually a cheaper fixture, a wider fixture scope, or
-  moving the pure check out of the fixture's reach — not fewer cases.
+  milliseconds. `--fixture-timing` names the fixture. The fix is usually a
+  cheaper fixture, a wider fixture scope, or moving the pure check out of the
+  fixture's reach — not fewer cases.
 - A `suite.costly_functions[]` entry with a high `case_count`: the grid itself
   is the cost. Read the parameters for cases that exercise the same branch.
 - Without pytest, a high `test_functions[].static_case_count` is the same lead

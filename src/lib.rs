@@ -21,12 +21,13 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub mod accept;
 pub(crate) mod assertion_helpers;
 pub mod cost;
 pub mod coverage;
+pub mod fixture_timing;
 pub mod guide;
 pub mod mock_api;
 pub(crate) mod parametrize;
@@ -156,6 +157,9 @@ pub struct Suite {
     pub measured_seconds: Option<f64>,
     /// The part of `measured_seconds` spent in fixture setup and teardown.
     pub fixture_seconds: Option<f64>,
+    /// Setup time per fixture, costliest first — see [`FixtureTiming`].
+    /// `null` unless `--fixture-timing` was passed and the run reported.
+    pub fixture_timings: Option<Vec<FixtureTiming>>,
 }
 
 /// One collected test item (a single parametrized case) and its measured
@@ -191,6 +195,25 @@ pub struct CostlyFunction {
     /// A grid whose fixture setup and teardown take the time while the call
     /// does almost nothing — see [`cost::is_fixture_dominated`].
     pub fixture_dominated: bool,
+}
+
+/// One fixture's measured setup cost over the whole run
+/// (`--fixture-timing`). Two fixtures of one name (an override) are two
+/// records, told apart by `defined_at`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FixtureTiming {
+    pub name: String,
+    pub scope: String,
+    /// `path:line` from pytest's working directory, or the module name for a
+    /// fixture from an installed package.
+    pub defined_at: String,
+    /// Times the fixture was set up.
+    pub setup_count: u64,
+    /// Time in the fixture's own setup, without the fixtures it requests and
+    /// without teardown.
+    pub total_seconds: f64,
+    /// Tests that requested it, directly or through another fixture.
+    pub test_count: u64,
 }
 
 /// What share of the measured test time goes to tests carrying one marker
@@ -481,6 +504,7 @@ fn empty_inventory(project: Project) -> Inventory {
             marker_shares: Vec::new(),
             measured_seconds: None,
             fixture_seconds: None,
+            fixture_timings: None,
         },
         files: Vec::new(),
         test_functions: Vec::new(),
@@ -708,6 +732,10 @@ fn run_workspace_static(
 /// Each of `cost_markers` costs one more `pytest -m <marker> --collect-only`
 /// run and yields one `suite.marker_shares` entry.
 ///
+/// `fixture_timing` loads a plugin into the durations run and fills
+/// `suite.fixture_timings`. It adds no run of its own, unless pytest cannot
+/// start with the plugin: the durations run is then repeated without it.
+///
 /// `project_package_override` wins over the discovered `Inventory.project.name`
 /// when picking the `--cov=<pkg>` argument. This matches the CLI's
 /// `--project-package` flag.
@@ -719,6 +747,7 @@ pub fn run_with_pytest(
     pytest_args: &[String],
     no_coverage: bool,
     cost_markers: &[String],
+    fixture_timing: bool,
     project_package_override: Option<&str>,
     top_n: usize,
     accept_opts: &AcceptOptions,
@@ -765,6 +794,7 @@ pub fn run_with_pytest(
         pytest_args,
         no_coverage,
         cost_markers,
+        fixture_timing,
     );
     Ok(inv)
 }
@@ -791,6 +821,7 @@ fn invoke_pytest_for_inventory(
     pytest_args: &[String],
     no_coverage: bool,
     cost_markers: &[String],
+    fixture_timing: bool,
 ) {
     // Preflight: probe `import pytest` against the resolved interpreter
     // before firing the pytest subprocesses (collection, durations,
@@ -809,8 +840,29 @@ fn invoke_pytest_for_inventory(
 
     let collection =
         pytest::run_collection(program, extra_python_args, subprocess_cwd, tests_dirs, pytest_args);
-    let durations =
-        pytest::run_durations(program, extra_python_args, subprocess_cwd, tests_dirs, pytest_args);
+    let plugin = if fixture_timing { fixture_timing::Plugin::install() } else { None };
+    let mut durations = pytest::run_durations(
+        program,
+        extra_python_args,
+        subprocess_cwd,
+        tests_dirs,
+        pytest_args,
+        plugin.as_ref(),
+    );
+    inv.suite.fixture_timings = plugin.as_ref().and_then(fixture_timing::Plugin::collect);
+    // pytest aborts when it cannot import the plugin (an interpreter that
+    // ignores `PYTHONPATH`). An optional extra must not cost the durations.
+    if plugin.is_some() && inv.suite.fixture_timings.is_none() && durations.cases.is_empty() {
+        tracing::warn!("repeating the durations run without the fixture-timing plugin");
+        durations = pytest::run_durations(
+            program,
+            extra_python_args,
+            subprocess_cwd,
+            tests_dirs,
+            pytest_args,
+            None,
+        );
+    }
 
     let ran_pytest = collection.test_count.is_some()
         || !durations.slowest_tests.is_empty()
@@ -895,6 +947,7 @@ pub fn run_audit_with_pytest(
     pytest_args: &[String],
     no_coverage: bool,
     cost_markers: &[String],
+    fixture_timing: bool,
     project_package_override: Option<&str>,
     top_n: usize,
     member_cwd: MemberCwd,
@@ -914,6 +967,7 @@ pub fn run_audit_with_pytest(
             pytest_args,
             no_coverage,
             cost_markers,
+            fixture_timing,
             project_package_override,
             top_n,
             accept_opts,
@@ -941,6 +995,7 @@ pub fn run_audit_with_pytest(
             pytest_args,
             no_coverage,
             cost_markers,
+            fixture_timing,
             top_n,
             member_cwd,
             accept_opts,
@@ -955,6 +1010,7 @@ pub fn run_audit_with_pytest(
         pytest_args,
         no_coverage,
         cost_markers,
+        fixture_timing,
         project_package_override,
         top_n,
         accept_opts,
@@ -971,6 +1027,7 @@ fn run_workspace_with_pytest(
     pytest_args: &[String],
     no_coverage: bool,
     cost_markers: &[String],
+    fixture_timing: bool,
     top_n: usize,
     member_cwd: MemberCwd,
     accept_opts: &AcceptOptions,
@@ -1032,6 +1089,7 @@ fn run_workspace_with_pytest(
             pytest_args,
             no_coverage,
             cost_markers,
+            fixture_timing,
         );
         if inv.tool.ran_pytest {
             any_ran_pytest = true;

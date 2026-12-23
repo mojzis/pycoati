@@ -186,6 +186,7 @@ mod tests {
                 marker_shares: Vec::new(),
                 measured_seconds: None,
                 fixture_seconds: None,
+                fixture_timings: None,
             },
             files: Vec::new(),
             test_functions: Vec::new(),
@@ -275,6 +276,7 @@ mod tests {
             }],
             measured_seconds: Some(30.0),
             fixture_seconds: Some(20.0),
+            fixture_timings: None,
         };
         inv.tool = ToolInfo::with_runtime(true, true);
         inv.test_functions = vec![

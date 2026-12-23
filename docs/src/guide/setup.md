@@ -116,9 +116,14 @@ pycoati . --format pretty
   runtime, 885 tests`). `NAME` is any `pytest -m` expression. Repeatable; each
   one adds a `pytest -m <NAME> --collect-only` run. Ignored with
   `--static-only`. A `-m` or `-k` in `--pytest-args` still narrows the
-  measured run, and the share counts only measured tests. There is no
-  per-fixture equivalent: pytest does not time fixtures separately from the
-  tests that request them.
+  measured run, and the share counts only measured tests.
+- `--fixture-timing` — time the setup of every fixture, in
+  `suite.fixture_timings` and as "Top costly fixtures" in `--format pretty`.
+  Loads a small pytest plugin into the durations run, from a temporary
+  directory on `PYTHONPATH`: nothing is installed and no run is added. If
+  the interpreter ignores `PYTHONPATH` (`python -I`), `fixture_timings` stays
+  `null` and the durations run is repeated without the plugin. Not shown in
+  `--format summary`. Ignored with `--static-only`.
 - `--top-suspicious <N>` — cap the `top_suspicious.test_functions` and
   `top_suspicious.files` lists. Default: `20`. `0` returns empty lists. This
   changes list length only — it is not a threshold and it does not change any

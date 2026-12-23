@@ -40,8 +40,8 @@ pycoati . --static-only
 ```
 
 Key flags: `--format <json|pretty|summary>`, `--output <PATH>`, `--tests-dir <PATH>`,
-`--static-only`, `--no-coverage`, `--cost-marker <NAME>`, `--top-suspicious <N>`,
-`--project-package <NAME>`, `--python <CMD>`, `--pytest-args <STR>`,
+`--static-only`, `--no-coverage`, `--cost-marker <NAME>`, `--fixture-timing`,
+`--top-suspicious <N>`, `--project-package <NAME>`, `--python <CMD>`, `--pytest-args <STR>`,
 `--member-cwd <root|member>`, `--accept-file <PATH>`, `--no-accept`,
 `--include-accepted`. See `pycoati --help` for the full list.
 

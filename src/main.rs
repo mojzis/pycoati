@@ -155,6 +155,12 @@ struct Cli {
     #[arg(long, value_name = "NAME")]
     cost_marker: Vec<String>,
 
+    /// Time the setup of every fixture, reported in `suite.fixture_timings`.
+    /// Loads a small pytest plugin into the durations run; adds no run of
+    /// its own. Ignored with `--static-only`.
+    #[arg(long)]
+    fixture_timing: bool,
+
     /// Output format. `json` (default) emits the structured `Inventory`
     /// payload; `pretty` emits the aligned-column plain-text view; `summary`
     /// emits a few lines per project (suite figures, the suspicious
@@ -451,6 +457,7 @@ fn run_audit(cli: &Cli) -> Result<()> {
             &pytest_args,
             cli.no_coverage,
             &cli.cost_marker,
+            cli.fixture_timing,
             cli.project_package.as_deref(),
             top_n,
             cli.member_cwd.into(),
